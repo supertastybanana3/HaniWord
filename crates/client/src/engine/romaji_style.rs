@@ -397,6 +397,13 @@ pub fn record(add: &Stats) {
     }
     let Some(path) = path() else { return };
     let Some(_lock) = FileLock::acquire() else { return };
+    // 2026-11-27: 読めなかった表 (壊れた・形が違う) は、数え直して書く前に romaji_style_stats.json.broken-<日時> へ移す (前は控えずに上書きした)。
+    // 読めない・移せないときは書かない。記録 (compat_log.txt) にはファイル名だけ書く
+    match shared::keep_unreadable(&path, |text| serde_json::from_str::<Stats>(text).is_ok()) {
+        Ok(Some(kept)) => crate::guard::record(&format!("romaji style counts could not be read (unreadable); kept the file as {kept} and started counting again")),
+        Ok(None) => {}
+        Err(_) => return,
+    }
     let mut stats = read_file(&path);
     let today = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64() / 86400.0);
     stats.add_with_decay(add, today);

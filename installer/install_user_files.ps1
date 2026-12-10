@@ -100,6 +100,72 @@ foreach ($file in Get-ChildItem -LiteralPath $Payload -Recurse -File -Force) {
 }
 if ($copied -eq 0) { throw "Empty payload" }
 
+# 2026-12-04: the conversion model HaniWord uses is the downloaded zenz-v3.2-small with HaniWord's changes (CC BY-SA 4.0).
+# zenz_edit.tsv (in the payload) names the source and the result (file name, size, SHA-256) and lists byte runs to write
+# (offset, new bytes in hex). The result is written next to the user's copy of the model only when both the source and the result
+# match the table. On any mismatch or error no result is left behind and the server keeps reading the downloaded model; the
+# installation goes on either way. The downloaded model itself is never changed (Setup reuses it by its SHA-256).
+function Get-Sha256Hex([byte[]]$Bytes) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return ([BitConverter]::ToString($sha.ComputeHash($Bytes)) -replace '-', '').ToLowerInvariant() } finally { $sha.Dispose() }
+}
+
+function Install-ZenzEdit([string]$Table, [string]$Source, [string]$Directory) {
+    $result = $null
+    $temp = $null
+    try {
+        if (-not (Test-Path -LiteralPath $Table -PathType Leaf)) { return "no table" }
+        $from = $null; $to = $null
+        $runs = New-Object System.Collections.Generic.List[string[]]
+        foreach ($line in [IO.File]::ReadAllLines($Table, [Text.Encoding]::UTF8)) {
+            if ($line -eq "" -or $line.StartsWith("#")) { continue }
+            [string[]]$fields = $line.Split("`t")
+            if ($fields[0] -eq "source" -and $fields.Count -eq 4) { $from = $fields }
+            elseif ($fields[0] -eq "result" -and $fields.Count -eq 4) { $to = $fields }
+            elseif ($fields.Count -eq 2 -and $fields[0] -match '^\d{1,12}$' -and $fields[1] -match '^([0-9a-f]{2}){1,4096}$') { $runs.Add($fields) }
+            else { throw "Unexpected line in the table" }
+        }
+        if ($null -eq $from -or $null -eq $to -or $runs.Count -eq 0) { throw "Incomplete table" }
+        foreach ($field in @($from[1], $to[1])) { if ($field -notmatch '^[A-Za-z0-9._-]+\.gguf$') { throw "Unexpected file name in the table" } }
+        if ($from[1] -eq $to[1]) { throw "The result must not replace the downloaded model" }
+        foreach ($field in @($from[2], $to[2])) { if ($field -notmatch '^\d{1,12}$') { throw "Unexpected size in the table" } }
+        foreach ($field in @($from[3], $to[3])) { if ($field -notmatch '^[0-9a-f]{64}$') { throw "Unexpected SHA-256 in the table" } }
+        $result = Join-Path $Directory $to[1]
+        $temp = "$result.tmp"
+        foreach ($path in @($result, $temp)) {
+            if (Test-Path -LiteralPath $path) {
+                if (Test-Linked (Get-Item -LiteralPath $path -Force)) { throw "Linked entry rejected: $path" }
+                # the copy of an earlier install goes first: a mismatch below must leave no copy
+                Remove-Item -LiteralPath $path -Force
+            }
+        }
+        if ([IO.Path]::GetFileName($Source) -ne $from[1]) { throw "Unexpected source" }
+        $bytes = [IO.File]::ReadAllBytes($Source)
+        if ($bytes.Length -ne [int64]$from[2] -or (Get-Sha256Hex $bytes) -ne $from[3]) { return "kept the downloaded model: the source does not match" }
+        foreach ($run in $runs) {
+            $offset = [int64]$run[0]
+            $count = $run[1].Length / 2
+            if ($offset + $count -gt $bytes.Length) { throw "A run lies outside the file" }
+            for ($i = 0; $i -lt $count; $i++) { $bytes[$offset + $i] = [Convert]::ToByte($run[1].Substring(2 * $i, 2), 16) }
+        }
+        if ($bytes.Length -ne [int64]$to[2] -or (Get-Sha256Hex $bytes) -ne $to[3]) { return "kept the downloaded model: the result does not match" }
+        [IO.File]::WriteAllBytes($temp, $bytes)
+        Move-Item -LiteralPath $temp -Destination $result
+        return "edited"
+    } catch {
+        if ($result -and (Test-Path -LiteralPath $result) -and -not (Test-Linked (Get-Item -LiteralPath $result -Force))) {
+            Remove-Item -LiteralPath $result -Force -ErrorAction SilentlyContinue
+        }
+        return "kept the downloaded model: $($_.Exception.Message)"
+    } finally {
+        if ($temp -and (Test-Path -LiteralPath $temp) -and -not (Test-Linked (Get-Item -LiteralPath $temp -Force))) {
+            Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+# Read from the protected payload copy (checked by Setup), written into the user's data folder
+$null = Install-ZenzEdit -Table (Join-Path $Payload "zenz_edit.tsv") -Source (Join-Path $Payload "zenz-v3.2-small.gguf") -Directory $target
+
 # A new install or update tries the GPU (and the AVX2 CPU build) again: drop the markers the launcher leaves after a server crashed while loading
 foreach ($name in @("backend_failed.txt", "cpu_avx2_failed.txt")) {
     $marker = Join-Path $target $name

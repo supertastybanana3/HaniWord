@@ -343,6 +343,143 @@ fn slash_command_to_learn(typed_text: &str, chose_latin: bool) -> Option<String>
     super::slash_commands::latin_commit(typed_text, chose_latin && !forced_commit())
 }
 
+/// 2026-11-25: 変換サーバーに渡す左の文脈の代わりの字 (前の字を読めない欄では、直前に確定した字を左の文脈にする。surrounded_text.rs の context_to_send)。
+/// 書きかけを始めたときに前の字が読めて空だった (欄の頭・空の欄) なら渡さない。欄をアプリが空にした (チャットの送信のあとなど) あとの最初の文で、
+/// 前の文の最後の 1 字 (です の す) が左の文脈になり、AI が 橋を渡って を はしを渡って と変換していた
+fn context_fallback(comp: &Composition) -> Option<String> {
+    // 2026-11-28: 前の字を読めない欄では、直前に確定した 1 字ではなく、同じ欄で続けて確定した字の末尾 (committed_run) を渡す
+    fallback_context(comp.text_before.as_deref(), &committed_run(), comp.char_before)
+}
+
+fn fallback_context(text_before: Option<&str>, run: &str, char_before: Option<char>) -> Option<String> {
+    if text_before == Some("") {
+        None
+    } else if run.is_empty() {
+        char_before.map(|c| c.to_string())
+    } else {
+        Some(run.to_string())
+    }
+}
+
+/// 2026-11-28: 同じ欄で続けて確定した字の末尾 (COMMITTED_RUN_CHARS 字まで。メモリだけで書き出さない)。前の字を読めない欄 (ターミナルなど) で、
+/// 変換サーバーの左の文脈の代わりにする。前は直前に確定した 1 字だけで、確定の直後の続き (確認して + るよ) が て 1 字から助詞を引けず、
+/// 文頭扱いの ルよ になっていた。欄の移り (フォーカス)・入力中でないときに入力を始めないキー (改行・Tab・Esc・矢印・Backspace・Delete・
+/// Ctrl のキー・半角英数の素通し)・覚えない欄で捨てる (前の欄の字を次の欄の文脈に混ぜない)
+static COMMITTED_RUN: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+const COMMITTED_RUN_CHARS: usize = 30;
+
+pub fn note_committed_run(text: &str) {
+    let mut run = COMMITTED_RUN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    *run = extended_run(&run, text);
+}
+
+/// 控えに text を足して、末尾 COMMITTED_RUN_CHARS 字にしたもの
+fn extended_run(run: &str, text: &str) -> String {
+    let joined = format!("{run}{text}");
+    let n = joined.chars().count();
+    joined.chars().skip(n.saturating_sub(COMMITTED_RUN_CHARS)).collect()
+}
+
+pub fn clear_committed_run() {
+    COMMITTED_RUN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
+}
+
+fn committed_run() -> String {
+    COMMITTED_RUN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+}
+
+/// 2026-11-28: 確定の直後の短い入力の仮表示で、頭に付けてよい直前の確定の最後の文節。読みのままのひらがなだけで (して・はず・こと)、
+/// 1 字の格助詞 (は・を・の・に・も・が・へ) でないもの。格助詞の後ろは次の文節の頭なので、付けると次の語の字が替わった (一般の文の確定の直後の組で)
+fn after_commit_anchor(segment: &Segment) -> bool {
+    !segment.text.is_empty() && segment.text == segment.reading
+        && segment.text.chars().all(|c| ('ぁ'..='ゖ').contains(&c) || c == 'ー')
+        && !matches!(segment.text.as_str(), "は" | "を" | "の" | "に" | "も" | "が" | "へ")
+}
+
+/// 2026-11-28: 確定の直後の短い入力の仮表示。直前の確定の最後の文節 (after_commit_anchor) の読みを頭に付けて辞書だけで変換し、その長さで切った後ろ。
+/// 変換サーバーの左の文脈からはその字を除いて送り、変換のあとで元に戻す。左の文脈がその字で終わらない・切れないときは None (今までどおり)
+fn anchored_draft(ipc: &mut IPCService, anchor: &Segment, reading: &str) -> Result<Option<Vec<Segment>>> {
+    let Some((left, right)) = crate::tsf::surrounded_text::last_sent_context() else { return Ok(None) };
+    let Some(stripped) = left.strip_suffix(anchor.text.as_str()) else { return Ok(None) };
+    ipc.set_context(stripped.to_string(), right.clone())?;
+    let joined = format!("{}{}", anchor.reading, reading);
+    let converted = ipc.convert_with(joined.clone(), String::new(), true, true);
+    let restored = ipc.set_context(left, right);
+    let segments = build_segments(&joined, converted?);
+    restored?;
+    Ok(cut_after_anchor(&segments, anchor))
+}
+
+/// 頭が anchor の読みの変換の文節から、anchor の後ろを取り出す (convert_rest_after と同じ切り方。切れ目が文節の中に落ちたら、
+/// その文節までの字が anchor の字で始まるときだけ残りを 1 文節に)
+fn cut_after_anchor(segments: &[Segment], anchor: &Segment) -> Option<Vec<Segment>> {
+    let anchor_len = anchor.reading.chars().count();
+    let chars: Vec<char> = segments.iter().flat_map(|s| s.reading.chars()).collect();
+    let (mut covered, mut text_before) = (0, String::new());
+    for (i, segment) in segments.iter().enumerate() {
+        let len = segment.reading.chars().count();
+        if covered + len == anchor_len {
+            return (i + 1 < segments.len()).then(|| segments[i + 1..].to_vec());
+        }
+        if covered + len > anchor_len {
+            let joined_text = format!("{text_before}{}", segment.text);
+            let rest_text = joined_text.strip_prefix(anchor.text.as_str()).filter(|t| !t.is_empty())?;
+            let mut tail = vec![Segment { reading: chars[anchor_len..covered + len].iter().collect(), text: rest_text.to_string(), ..Default::default() }];
+            tail.extend_from_slice(&segments[i + 1..]);
+            return Some(tail);
+        }
+        covered += len;
+        text_before.push_str(&segment.text);
+    }
+    None
+}
+
+#[cfg(test)]
+mod after_commit_tests {
+    use super::*;
+
+    fn seg(reading: &str, text: &str) -> Segment {
+        Segment { reading: reading.into(), text: text.into(), ..Default::default() }
+    }
+
+    /// 2026-11-28: 前の字を読めない欄の左の文脈の代わりは、同じ欄で続けて確定した字の末尾 (30 字まで)。控えが空なら直前の 1 字、欄が空にされたあとは渡さない
+    #[test]
+    fn unreadable_fields_get_the_committed_run() {
+        assert_eq!(extended_run("", "資料を"), "資料を");
+        assert_eq!(extended_run("資料を", "確認して"), "資料を確認して");
+        let long = extended_run(&"あ".repeat(29), "いう");
+        assert_eq!(long.chars().count(), 30);
+        assert!(long.ends_with("あいう"));
+        assert_eq!(fallback_context(None, "資料を確認して", Some('て')).as_deref(), Some("資料を確認して"));
+        assert_eq!(fallback_context(None, "", Some('て')).as_deref(), Some("て"));
+        assert_eq!(fallback_context(Some(""), "資料を確認して", Some('て')), None);
+        assert_eq!(fallback_context(None, "", None), None);
+    }
+
+    /// 2026-11-28: 確定の直後の短い入力の頭に付けるのは、読みのままのひらがなだけの文節 (1 字の格助詞は付けない)
+    #[test]
+    fn only_kana_segments_anchor_the_next_input() {
+        assert!(after_commit_anchor(&seg("して", "して")));
+        assert!(after_commit_anchor(&seg("て", "て")));
+        assert!(after_commit_anchor(&seg("はず", "はず")));
+        for (reading, text) in [("しって", "知って"), ("の", "の"), ("は", "は"), ("を", "を"), ("てすと", "テスト"), ("、", "、"), ("", "")] {
+            assert!(!after_commit_anchor(&seg(reading, text)), "{text}");
+        }
+    }
+
+    /// 2026-11-28: 頭に付けた文節の読みの長さで切る。切れ目が文節の中なら、その文節までの字が頭の字で始まるときだけ残りを 1 文節に
+    #[test]
+    fn anchored_conversion_is_cut_after_the_anchor() {
+        let anchor = seg("して", "して");
+        let texts = |segments: Option<Vec<Segment>>| segments.map(|s| s.iter().map(|x| format!("{}:{}", x.reading, x.text)).collect::<Vec<_>>());
+        assert_eq!(texts(cut_after_anchor(&[seg("して", "して"), seg("る", "る")], &anchor)), Some(vec!["る:る".to_string()]));
+        assert_eq!(texts(cut_after_anchor(&[seg("してる", "してる")], &anchor)), Some(vec!["る:る".to_string()]));
+        // 頭の字が替わったら使わない・後ろが無ければ使わない
+        assert_eq!(texts(cut_after_anchor(&[seg("してる", "四手る")], &anchor)), None);
+        assert_eq!(texts(cut_after_anchor(&[seg("して", "して")], &anchor)), None);
+    }
+}
+
 #[cfg(test)]
 mod forced_commit_tests {
     use super::*;
@@ -367,6 +504,16 @@ mod forced_commit_tests {
         assert_eq!(slash_command_to_learn("kyouha", true), None, "強いられた確定で、持っている綴りを捨てた");
         super::super::slash_commands::note_switched("kyouha");
         assert_eq!(slash_command_to_learn("kyouha", true), Some("kyouha".to_string()), "利用者の確定では覚える");
+    }
+
+    /// 2026-11-25: 前の字が読めて空だった欄では、前の文の最後の字を左の文脈の代わりにしない。読めない欄では今までどおり直前に確定した字
+    #[test]
+    fn readable_empty_field_sends_no_stale_char_as_context() {
+        // 2026-11-28: 代わりは committed_run (同じ欄で続けて確定した字) が空のときの形で見る (控えはプロセスで 1 つなので、並んで走るほかの試験と分ける)
+        assert_eq!(fallback_context(Some(""), "", Some('す')), None, "欄が空と読めたら、前の文の最後の字を文脈にしない");
+        assert_eq!(fallback_context(None, "", Some('す')).as_deref(), Some("す"), "前の字を読めない欄では今までどおり");
+        assert_eq!(fallback_context(Some("前の文。"), "", Some('。')).as_deref(), Some("。"));
+        assert_eq!(fallback_context(None, "", None), None);
     }
 
     /// 2026-11-25 (Excel の件): 行き先なしの移りで控えた打鍵 (h) は、すぐの行き先ありの移りのあと、次のキー (a) の動作の頭に戻る。
@@ -520,7 +667,7 @@ pub struct Segment {
     pub windows_pending: bool,
     /// 2026-10-22 (M3.6): 変換サーバーの注記 (候補の字, 「種類<TAB>注記」)。出すかどうかは設定 (server_note)
     pub notes: Vec<(String, String)>,
-    /// 2026-10-29 (試験中、設定 input.live_short_dictionary): 短い入力の Space で見せている辞書の変換と違った、AI の変換 (候補の一覧の 2 番目に混ぜる)
+    /// 2026-10-29 (試験中、設定 input.short_input_dictionary): 短い入力の Space で見せている辞書の変換と違った、AI の変換 (候補の一覧の 2 番目に混ぜる)
     pub ai_text: Option<String>,
     /// 2026-11-02: 一覧の本当の末尾に置く、打ったとおりの英字の候補 (typed_latin_candidate)。一覧を並べ直しても末尾に戻す
     pub typed_latin: Option<String>,
@@ -791,6 +938,8 @@ pub struct Composition {
     /// 2026-10-28: 確定した最後の字。確定の直後のキーが入力を始める字のときだけ残し、その入力の char_before に使う (次の handle_action で捨てる)。
     /// 確定の取り消し (last_commit) は確定の直後のキーで忘れるので、それとは別に持つ (TSF で前の字を読めない欄で、2 + Enter のあとの .5 が 2。5 になっていた。B の写経 10-28)
     pub commit_tail: Option<char>,
+    /// 2026-11-28: 入力を始めたときの、直前の確定の最後の文節 (after_commit_anchor に合うものだけ)。確定の直後の短い入力の仮表示に使う (anchored_draft)
+    pub after_anchor: Option<Segment>,
     /// ^ _ による上付き・下付きの入力状態 (scripts.rs)
     pub script: super::scripts::ScriptState,
     /// TeX のコマンド (\ のあとの英字) を打っている途中
@@ -896,6 +1045,7 @@ impl Composition {
         self.next_word_pick = None;
         self.prev_word.clear();
         self.char_before = None;
+        self.after_anchor = None;
         self.typo_repair = None;
         self.typo_repair_declined = false;
         self.typo_suggestions.clear();
@@ -1010,7 +1160,8 @@ fn accents_on_hold(composition: &Composition, mode: &InputMode, c: char) -> bool
         && !super::diacritics::variants(c).is_empty()
 }
 
-/// 2026-10-29: ライブ変換の表示を落ち着かせる 2 つの設定 (input.live_keep_refined, input.live_short_dictionary)。2026-10-30 から初期値はどちらもオン。
+/// 2026-10-29: ライブ変換の表示を落ち着かせる 2 つの設定 (input.live_keep_refined, input.short_input_dictionary)。2026-10-30 から初期値はどちらもオン。
+/// 2026-11-28: 短い入力の項目は名前を live_short_dictionary から替え、初期値を切りにした (短い入力も AI で変換する。shared の InputConfig)。
 /// 試験のビルドでは設定を読まず、決めた値 (LiveOptions) が無ければどちらもオフ (前からの試験の前提)
 fn live_options() -> (bool, bool) {
     #[cfg(test)]
@@ -1021,7 +1172,9 @@ fn live_options() -> (bool, bool) {
     *OPTIONS.get_or_init(|| {
         if cfg!(test) { return (false, false); }
         let input = shared::AppConfig::read_or_default().input;
-        (input.live_keep_refined, input.live_short_dictionary)
+        // 2026-11-29: AVX 無しの CPU の版 (llama_cpu) で動いているときは、設定によらず短い入力を辞書の変換のまま見せる (shared::short_input_dictionary_effective)
+        let backend = shared::AiBackendStatus::read();
+        (input.live_keep_refined, shared::short_input_dictionary_effective(&input, backend.as_ref()))
     })
 }
 
@@ -1030,7 +1183,7 @@ thread_local! {
     static LIVE_OPTIONS_FOR_TESTS: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
 }
 
-/// 2026-10-29 (試験中、設定 input.live_short_dictionary): これ以下の字数の読みを「短い入力」とする。正解つきの文 206 文 (文節の字と読み) の
+/// 2026-10-29 (試験中、設定 input.short_input_dictionary): これ以下の字数の読みを「短い入力」とする。正解つきの文 206 文 (文節の字と読み) の
 /// 文の頭と文節 1〜2 個のかたまり 2,433 件で、一番上が正解になる割合を辞書だけと AI で比べると、6 字までは差が 3 点ほど (81.6% と 84.9%) で、
 /// 7 字から 5〜16 点に開く (写経の手間を読みの長さ別に比べたデータが出たら決め直す)
 const SHORT_LIVE_CHARS: usize = 6;
@@ -1049,7 +1202,15 @@ fn settled_live_prefix(comp: &Composition, reading: &str) -> Option<(Vec<Segment
     Some((kept.to_vec(), rest.to_string()))
 }
 
-/// 2026-10-29 (試験中、設定 input.live_short_dictionary): Space で求めた AI の変換を、見えている (辞書の) 文節の候補に混ぜる印を付ける。
+/// 2026-11-27 (英字の語の途中で手が止まった件): 清書した前のほうの後ろの読みが、そのあと打ち足した・消した形のままか。前の表示で前のほうの
+/// すぐ後ろにあった文節の読みと、今の後ろの読みの、どちらかがもう一方の頭なら真。どちらでもなければ (かなの読みが英字の語に組み直された:
+/// きのう|うぃんど のあとに s を打って きのう|Windows)、前のほうは今と違う続きで選んだ字なので保たない (前は 機能 が残り、機能Windows になった)
+fn live_rest_continues(comp: &Composition, rest: &str) -> bool {
+    let Some(next) = comp.segments.get(comp.live_settled) else { return true };
+    rest.starts_with(next.reading.as_str()) || next.reading.starts_with(rest)
+}
+
+/// 2026-10-29 (試験中、設定 input.short_input_dictionary): Space で求めた AI の変換を、見えている (辞書の) 文節の候補に混ぜる印を付ける。
 /// 文節の区切りが AI と同じならその文節に、見えているのが 1 文節なら AI の変換の全体を。区切りが違えば混ぜない
 fn attach_ai_alternatives(segments: &mut [Segment], ai: &[Segment]) {
     if let [only] = segments {
@@ -1124,10 +1285,25 @@ fn live_refinement_reading(comp: &Composition, complete: bool) -> String {
 /// 前のほうの最後の文節が読みのかなのまま (AI が字を替えていない と・の・が など) で、つなげた変換で切れ目をまたぐ語の字が替わるとき
 /// (かなの文節と後ろの字で 1 語の漢字になる形。後ろだけを文頭として変換すると、その 1 語にならず、かなの文節 + 1 字の漢字のまま確定していた)。
 /// 漢字・カタカナの文節 (AI が選んだ字) は今までどおり残す
+/// 2026-11-25: 変換サーバーには、前のほうの字 (頭に付けた最後の文節より前。後ろだけを変換するときは前のほう全部) を左の文脈の足しとして渡す。
+/// 辞書だけの変換は、左の文脈の終わりがかななら、その語の品詞から格子をつなぐ (仕事 49)。前は足しを渡さず、頭に付けた文節がかなのまま (ままで・はずで) で
+/// 後ろとつないだ変換を使う形 (ままで + いい) が、文頭からの変換になって 形式名詞が文頭の形 (ママでいい・ハズで) になり、清書の前の仮表示に出ていた
+/// (清書で かな に戻る)。前のほうが漢字で終わるときは今までどおり文頭から
+fn rest_left_context(kept: &[Segment], anchored: bool) -> String {
+    // 2026-11-27: 足すのは、前のほうの最後の文節がひらがなだけ (読みのまま。読点・漢字の文節でない) のときだけ。漢字の文節や読点で終わる所で足すと、
+    // 辞書だけの変換が左の語の品詞からつないで後ろの語を崩した (置き換え + の過渡期に → のか時に、、+ 明示する → 命じする)
+    let Some(last) = kept.last() else { return String::new() };
+    if last.text != last.reading || !last.text.chars().all(|c| ('ぁ'..='ゖ').contains(&c) || c == 'ー') {
+        return String::new();
+    }
+    let end = if anchored { kept.len().saturating_sub(1) } else { kept.len() };
+    kept[..end].iter().map(|s| s.text.as_str()).collect()
+}
+
 fn convert_rest_after(ipc: &mut IPCService, kept: &[Segment], rest: &str) -> Result<(bool, Vec<Segment>)> {
     if let Some(anchor) = kept.last().filter(|s| !s.reading.is_empty()) {
         let joined = format!("{}{}", anchor.reading, rest);
-        let converted = ipc.convert_with(joined.clone(), String::new(), true, true)?;
+        let converted = ipc.convert_with(joined.clone(), rest_left_context(kept, true), true, true)?;
         let segments = build_segments(&joined, converted);
         let anchor_len = anchor.reading.chars().count();
         let mut covered = 0;
@@ -1157,7 +1333,7 @@ fn convert_rest_after(ipc: &mut IPCService, kept: &[Segment], rest: &str) -> Res
             text_before.push_str(&segment.text);
         }
     }
-    let converted = ipc.convert_with(rest.to_string(), String::new(), true, true)?;
+    let converted = ipc.convert_with(rest.to_string(), rest_left_context(kept, false), true, true)?;
     Ok((false, build_segments(rest, converted)))
 }
 
@@ -1942,6 +2118,71 @@ mod handle_action_tests {
         Segment { reading: reading.into(), text: text.into(), ..Default::default() }
     }
 
+    /// 2026-11-27 (英字の語の途中で手が止まった件の確かめ): 隔離した本物の変換サーバーを相手に、ライブ変換で英字の語の途中で手が止まって清書し、
+    /// そのあと残りを打つ。打鍵ごとの表示 (清書・仮表示の字 + 打ちかけ) を書き出す (AZK_LIVE_FIXTURE (APPDATA を置いた所) と AZK_RESTART_STAGE
+    /// (security-probe 版の変換サーバーの置き場) を指定したときだけ)。TSF の文脈が無いので、表示の所は live_draft_step を呼んで作る
+    #[test]
+    fn isolated_live_pause_inside_an_english_word() {
+        let (Ok(root), Ok(stage)) = (std::env::var("AZK_LIVE_FIXTURE"), std::env::var("AZK_RESTART_STAGE")) else { return };
+        let (root, stage) = (std::path::PathBuf::from(root), std::path::PathBuf::from(stage));
+        assert_eq!(std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap()).canonicalize().unwrap(),
+            root.join("appdata").canonicalize().unwrap());
+        struct Child(std::process::Child);
+        impl Drop for Child {
+            fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); }
+        }
+        let base = format!("haniword_rpc_test_live_{}", std::process::id());
+        let mut server = Child(std::process::Command::new(stage.join("azookey-server.exe")).current_dir(&stage).env("AZK_TEST_PIPE", &base)
+            .stdout(std::fs::File::create(root.join("live_server.stdout.txt")).unwrap())
+            .stderr(std::fs::File::create(root.join("live_server.stderr.txt")).unwrap())
+            .spawn().unwrap());
+        let started = Instant::now();
+        while shared::winsec::open_client_pipe(&shared::winsec::pipe_name(&base), "azookey-server.exe").is_err() {
+            assert!(server.0.try_wait().unwrap().is_none(), "the server exited");
+            assert!(started.elapsed() < Duration::from_secs(120), "the server never became ready");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let ipc = IPCService::new_for_tests(&base, &format!("{base}_ui_absent")).unwrap();
+        let _installed = Installed::new(Some(ipc));
+        let shown_now = |factory: &TextServiceFactory| -> String {
+            let mut comp = composition_of(factory);
+            comp.state = CompositionState::Composing;
+            let mut ipc = IMEState::get().unwrap().ipc_service.clone().unwrap();
+            let (pending, _) = TextServiceFactory::live_draft_step(&mut ipc, &mut comp).unwrap();
+            let text = format!("{}{}", comp.converted_text(), pending.unwrap_or_default());
+            set_composition(factory, comp);
+            text
+        };
+        let mut out = String::new();
+        // (打つ列, 手が止まって清書する所 (そこまでの字数))。自作の入力
+        for (raw, pause) in [("(windows+space)", 6), ("kokode(windows+space)", 12), ("kinouwindowsdesagasita", 10), ("kinouwindowsdesagasita", 11)] {
+            for (keep, short) in [(true, true), (true, false), (false, false)] {
+                let _options = LiveOptions::set(keep, short);
+                super::super::auto_english::set_english_sentence(false);
+                IMEState::get().unwrap().ipc_service.as_mut().unwrap().clear_text().unwrap();
+                let factory = factory_with(Composition { state: CompositionState::Composing, live: true, typed_valid: true, ..Default::default() });
+                let mut keys = vec![];
+                for (i, ch) in raw.chars().enumerate() {
+                    factory.handle_action(&[ClientAction::Insert(ch.to_string())], CompositionState::Composing).unwrap();
+                    let mut text = shown_now(&factory);
+                    if i + 1 == pause {
+                        let mut comp = composition_of(&factory);
+                        comp.state = CompositionState::Composing;
+                        set_composition(&factory, comp);
+                        factory.refine_live().unwrap();
+                        let refined = shown_now(&factory);
+                        text = format!("{text}<清書:{refined}:{}>", composition_of(&factory).live_settled);
+                    }
+                    keys.push(text);
+                }
+                let comp = composition_of(&factory);
+                out.push_str(&format!("{raw}\tpause={pause}\tkeep={keep}\tshort={short}\tfinal={}\treading={}\t{}\n",
+                    keys.last().cloned().unwrap_or_default(), comp.hiragana, keys.join(" ")));
+            }
+        }
+        std::fs::write(root.join("live_pause.tsv"), out).unwrap();
+    }
+
     /// 2026-11-19: F6・F7 は、英字と判定した所も、ローマ字として読めるなら かな にする (無変換キーと同じ決まり)。読めない綴り (google) は英字のまま。
     /// Space の前 (入力全体を 1 文節) とあと (注目文節だけ) の両方
     #[test]
@@ -2286,6 +2527,16 @@ mod handle_action_tests {
         assert!(drop_anchor);
         assert_eq!(text(tail), "うえ:dうえ");
         assert!(!convert_rest_after(&mut ipc, &kept3, "え").unwrap().0);
+        // 2026-11-25: 変換サーバーに渡す左の文脈の足しは、頭に付けた最後の文節より前の字 (後ろだけを変換するときは前のほう全部)
+        let front = vec![seg("あのみせは", "あの店は"), seg("あいている", "開いている"), seg("はずが", "はずが")];
+        assert_eq!(rest_left_context(&front, true), "あの店は開いている");
+        assert_eq!(rest_left_context(&front, false), "あの店は開いているはずが");
+        assert_eq!(rest_left_context(&[], true), "");
+        // 2026-11-27: 前のほうの最後の文節が漢字・読点なら足さない
+        let kanji_end = vec![seg("あのみせは", "あの店は"), seg("あいている", "開いている")];
+        assert_eq!(rest_left_context(&kanji_end, true), "");
+        let comma_end = vec![seg("あのみせは", "あの店は"), seg("、", "、")];
+        assert_eq!(rest_left_context(&comma_end, true), "");
     }
 
     /// 2026-10-29 (試験中 ①、設定 input.live_keep_refined): ライブ変換で、手が止まって AI が清書した前のほうは、そのあと打っても辞書の結果に戻らない
@@ -2342,9 +2593,21 @@ mod handle_action_tests {
         assert_eq!(type_to(&mut comp, &mut ipc, "あいうえ"), "Aあい|dうえ");
         assert_eq!(comp.live_settled, 1);
         assert_eq!(type_to(&mut comp, &mut ipc, "あいうえお"), "Aあい|dうえ|dお");
+        // 2026-11-27: 固めた前のほうの後ろのかなが英字の語に組み直されたら (うえ → WX)、前のほうも今の続きで変換し直す (保たない)。
+        // 後ろを消していって固めた文節の中に入っただけ (うえ → う) なら、今までどおり保つ
+        let mut comp = live("あいうえ");
+        comp.segments = vec![seg("あい", "Aあい"), seg("うえ", "Aうえ")];
+        comp.live_settled = 1;
+        assert_eq!(type_to(&mut comp, &mut ipc, "あいWX"), "dあい|dWX");
+        assert_eq!(comp.live_settled, 0);
+        let mut comp = live("あいうえ");
+        comp.segments = vec![seg("あい", "Aあい"), seg("うえ", "Aうえ")];
+        comp.live_settled = 1;
+        assert_eq!(type_to(&mut comp, &mut ipc, "あいう"), "Aあい|dう");
+        assert_eq!(comp.live_settled, 1);
     }
 
-    /// 2026-10-29 (試験中 ②、設定 input.live_short_dictionary): 短い入力 (読みが 6 字まで) は、手が止まっても清書しない (AI に問い合わせない)。
+    /// 2026-10-29 (試験中 ②、設定 input.short_input_dictionary): 短い入力 (読みが 6 字まで) は、手が止まっても清書しない (AI に問い合わせない)。
     /// Space では見えている辞書の変換を一番上に残し、AI の変換を候補の 2 番目に混ぜる。句読点での変換も辞書だけ。7 字からは今までどおり
     #[test]
     fn short_inputs_keep_the_dictionary_conversion() {
@@ -4925,6 +5188,11 @@ impl TextServiceFactory {
                 if matches!(action, UserAction::Enter | UserAction::Tab | UserAction::Escape | UserAction::Navigation(_)) || ctrl {
                     super::auto_english::set_english_sentence(false);
                 }
+                // 2026-11-28: 確定した字の控え (左の文脈の代わり) も、入力を始めないキーで捨てる (Shift などの修飾キーだけの押下では捨てない)
+                if !matches!(wparam.0, 0x10 | 0x11 | 0x12 | 0xA0..=0xA5 | 0x5B | 0x5C)
+                    && (ctrl || mode == InputMode::Latin || !matches!(action, UserAction::Input(_) | UserAction::Number(_) | UserAction::Space)) {
+                    clear_committed_run();
+                }
             }
         }
         match self.direct_prefix_pass(context, wparam, &composition, &mode, ctrl) {
@@ -5320,7 +5588,15 @@ impl TextServiceFactory {
         ipc.set_candidates(comp.predictions.iter().enumerate()
             .map(|(i, c)| if i == 0 { format!("{c}\u{1f}Tab") } else { format!("{c}\u{1f}") }).collect())?;
         ipc.set_selection(-1)?;
+        let before = crate::tsf::edit_session::placed_count();
         self.update_pos()?;
+        // 2026-11-27 (予測の窓が字を隠す件): 予測は頼まれずに出す窓なので、アプリから字の位置を受け取れなかったとき (位置を返さない・
+        // 高さ 0 の矩形・編集のセッションがあとで走る) は出さない。前の位置のまま出し、打っている字を覆っていた。見えない予測は Tab で使わない
+        if !cfg!(test) && !crate::tsf::edit_session::placed_since(before) {
+            comp.predictions.clear();
+            ipc.hide_window()?;
+            return Ok(());
+        }
         ipc.show_window()?;
         // 2026-10-29: 候補窓に頼めなかったら、見えていない予測の候補を Tab で使わない (再点検 R2)
         if super::ipc_service::ui_failures() != failures {
@@ -5486,7 +5762,7 @@ impl TextServiceFactory {
     pub fn refine_live(&self) -> Result<()> {
         let comp = self.borrow()?.borrow_composition()?.clone();
         let reading = live_refinement_reading(&comp, false);
-        // 2026-10-29 (試験中、設定 input.live_short_dictionary): 短い入力は清書しない (辞書の変換のまま。AI の変換は Space の一覧に混ぜる)
+        // 2026-10-29 (試験中、設定 input.short_input_dictionary): 短い入力は清書しない (辞書の変換のまま。AI の変換は Space の一覧に混ぜる)
         if comp.state != CompositionState::Composing || !comp.live || comp.refined || comp.hiragana.is_empty()
             || short_live_input(&comp, &reading) {
             return Ok(());
@@ -5527,12 +5803,41 @@ impl TextServiceFactory {
         Ok(())
     }
 
+    /// ライブ変換の表示の中身: 今の読みで仮表示を作り直すか決めて作る。末尾のローマ字の打ちかけ (変換し直さずに後ろに付ける字) と、作り直したかを返す。
+    /// 2026-11-27: 表示の所 (handle_action) から切り出した (試験で、TSF の文脈なしに打鍵ごとの表示を確かめるため。中身は前と同じ)
+    fn live_draft_step(ipc: &mut IPCService, comp: &mut Composition) -> Result<(Option<String>, bool)> {
+        // ん を nn と打つ人 (kunrei_nn) は、1 回目の n を「n」のまま見せる (どちらも「ん」だと何回打ったか分からない)
+        let nn_pending = super::auto_english::spelling().nn && ends_with_pending_n(&comp.hiragana);
+        let reading = if nn_pending {
+            let mut without_n = comp.hiragana.clone();
+            without_n.pop();
+            normalize_reading(&without_n)
+        } else {
+            composition_reading(comp)
+        };
+        let pending = if nn_pending {
+            Some("n".to_string())
+        } else {
+            live_pending_suffix(comp).filter(|p| !p.is_empty() && !p.ends_with('n'))
+        };
+        let mut drafted = false;
+        if reading.is_empty() {
+            comp.segments.clear();
+            comp.segments_reading.clear();
+        } else if (pending.is_none() || nn_pending) && (comp.segments.is_empty() || comp.segments_reading != reading) {
+            // 打鍵中は辞書だけで素早く仮表示し、手が止まったら Zenzai で変換し直す
+            Self::draft_live(ipc, comp, &reading)?;
+            drafted = true;
+        }
+        Ok((pending, drafted))
+    }
+
     /// ライブ変換の打鍵中の仮表示 (辞書だけ)。2026-10-29 (試験中、設定 input.live_keep_refined): AI が清書した前のほう
     /// (comp.live_settled の数の文節) は、読みの頭が合うあいだそのまま見せ、その後ろ (清書したときの最後の文節と、そのあと打った字) だけを辞書で変換する
     /// (前は打つたびに読み全体を辞書で変換し直し、清書した前のほうが辞書の結果に戻ってコロコロ変わった)。合わなくなったら今までどおり全体を辞書で
     fn draft_live(ipc: &mut IPCService, comp: &mut Composition, reading: &str) -> Result<()> {
         if live_options().0 {
-            if let Some((mut kept, rest)) = settled_live_prefix(comp, reading) {
+            if let Some((mut kept, rest)) = settled_live_prefix(comp, reading).filter(|(_, rest)| live_rest_continues(comp, rest)) {
                 if !rest.is_empty() {
                     let (drop_anchor, tail) = convert_rest_after(ipc, &kept, &rest)?;
                     if drop_anchor {
@@ -5547,6 +5852,17 @@ impl TextServiceFactory {
                 return Ok(());
             }
         }
+        // 2026-11-28: 確定の直後の短い入力は、直前の確定の最後の文節 (ひらがなだけ) の読みを頭に付けて辞書だけで変換し、その長さで切った後ろを見せる
+        // (確定の続きとして格子をつなぐ。知って + る が ル、開い + てる が 輝 にならない)。付けられない・切れないときは今までどおり
+        if let Some(anchor) = comp.after_anchor.clone().filter(|_| reading.chars().count() <= SHORT_LIVE_CHARS) {
+            if let Some(segments) = anchored_draft(ipc, &anchor, reading)? {
+                comp.live_settled = 0;
+                comp.segments = segments;
+                comp.segments_reading = reading.to_string();
+                comp.refined = false;
+                return Ok(());
+            }
+        }
         comp.live_settled = 0;
         let converted = ipc.convert_with(reading.to_string(), String::new(), true, true)?;
         comp.segments = build_segments(reading, converted);
@@ -5555,7 +5871,7 @@ impl TextServiceFactory {
         Ok(())
     }
 
-    /// 2026-10-29 (試験中、設定 input.live_short_dictionary): 短い入力の Space。見えている変換 (辞書の仮表示) はそのまま一番上に残し、
+    /// 2026-10-29 (試験中、設定 input.short_input_dictionary): 短い入力の Space。見えている変換 (辞書の仮表示) はそのまま一番上に残し、
     /// AI の変換は候補の一覧の 2 番目に混ぜる (attach_ai_alternatives)。見えているものが今の読みのものでなければ (打ちかけの n など)、辞書で変換し直す。
     /// AI の変換が間に合わない・失敗したら、辞書の変換だけで一覧を出す
     fn offer_ai_beside_dictionary(ipc: &mut IPCService, comp: &mut Composition, reading: &str) -> Result<()> {
@@ -6535,7 +6851,7 @@ impl TextServiceFactory {
             candidates.insert(1.min(candidates.len()), romaji);
         }
         segment.typed_latin = typed_latin_candidate(&segment.reading, typed.as_deref());
-        // 2026-10-29 (試験中、設定 input.live_short_dictionary): 短い入力の Space で求めた AI の変換を 2 番目に (一番上は見えていた辞書の変換のまま)
+        // 2026-10-29 (試験中、設定 input.short_input_dictionary): 短い入力の Space で求めた AI の変換を 2 番目に (一番上は見えていた辞書の変換のまま)
         if let Some(ai) = segment.ai_text.clone().filter(|ai| ai != &segment.text) {
             candidates.retain(|c| c != &ai);
             candidates.insert(1.min(candidates.len()), ai);
@@ -6700,7 +7016,7 @@ impl TextServiceFactory {
             comp.live_reading = false;
         }
 
-        self.update_context(&comp.display, comp.char_before)?;
+        self.update_context(&comp.display, context_fallback(&comp))?;
         // 。、？！ で変換しようとして変換できなかった: 変換中にせず入力を続ける
         let mut keep_composing = false;
         // 利用者が待っている動作の上限は、1 回のキーで 1 つ (最初の待つ動作から、動作を終えるまで。[ConvertAsOne, ConvertType] のように
@@ -6786,12 +7102,15 @@ impl TextServiceFactory {
                     let before = context.and_then(|context| self.preceding_text_in(&context, 40));
                     super::auto_english::set_text_before(before.as_ref().map(|(text, start)| (text.as_str(), *start)));
                     let committed_last = comp.last_commit.as_ref().and_then(|last| last.text.chars().last()).or(comp.commit_tail);
+                    let anchor = comp.last_commit.as_ref().and_then(|last| last.segments.last().cloned()).filter(after_commit_anchor);
                     self.start_composition()?;
                     self.update_pos()?;
                     comp.reset();
                     comp.prev_word = super::next_word::previous_word(before.as_ref().map(|(text, _)| text.as_str()));
                     comp.text_before = before.as_ref().map(|(text, _)| text.clone());
                     comp.char_before = before.as_ref().and_then(|(text, _)| text.chars().last()).or(committed_last);
+                    // 前の字を読める欄では、その字が直前の確定で終わっているときだけ (カーソルを動かした・アプリが書き換えたなら使わない)
+                    comp.after_anchor = anchor.filter(|a| before.as_ref().map_or(true, |(text, _)| text.ends_with(a.text.as_str())));
                     comp.last_commit = None;
                     comp.english_active = false;
                     comp.live = is_live_profile();
@@ -6914,6 +7233,8 @@ impl TextServiceFactory {
                         crate::debug_log::write(&format!("commit: hiding the candidate window failed: {error:?}"));
                     }
                     super::auto_english::note_sentence_commit(latin, explicit_latin, spaced);
+                    // 2026-11-28: 同じ欄で続けて確定した字を控える (覚えない欄では捨てる)
+                    if super::direct_field::private_field() { clear_committed_run(); } else { note_committed_run(&format!("{text}{suffix}")); }
                     super::auto_english::note_commit(Some(&text));
                     super::next_word::note_commit(Some(&shown));
                 }
@@ -6935,6 +7256,7 @@ impl TextServiceFactory {
                 ClientAction::CommitSmartSpace { reverse } => {
                     let previous = self.preceding_char().or_else(|| comp.last_commit.as_ref().and_then(|last| last.text.chars().last()));
                     let text = smart_space(previous, *reverse);
+                    note_committed_run(text);
                     self.start_composition()?;
                     let _ = self.set_preedit(text, &[], 1);
                     self.end_composition()?;
@@ -8050,29 +8372,7 @@ impl TextServiceFactory {
                 ipc.hide_window()?;
             }
             CompositionState::Composing if comp.live && !comp.live_reading && !comp.hiragana.is_empty() => {
-                // ん を nn と打つ人 (kunrei_nn) は、1 回目の n を「n」のまま見せる (どちらも「ん」だと何回打ったか分からない)
-                let nn_pending = super::auto_english::spelling().nn && ends_with_pending_n(&comp.hiragana);
-                let reading = if nn_pending {
-                    let mut without_n = comp.hiragana.clone();
-                    without_n.pop();
-                    normalize_reading(&without_n)
-                } else {
-                    composition_reading(&comp)
-                };
-                let pending = if nn_pending {
-                    Some("n".to_string())
-                } else {
-                    live_pending_suffix(&comp).filter(|p| !p.is_empty() && !p.ends_with('n'))
-                };
-                let mut drafted = false;
-                if reading.is_empty() {
-                    comp.segments.clear();
-                    comp.segments_reading.clear();
-                } else if (pending.is_none() || nn_pending) && (comp.segments.is_empty() || comp.segments_reading != reading) {
-                    // 打鍵中は辞書だけで素早く仮表示し、手が止まったら Zenzai で変換し直す
-                    Self::draft_live(&mut ipc, &mut comp, &reading)?;
-                    drafted = true;
-                }
+                let (pending, drafted) = Self::live_draft_step(&mut ipc, &mut comp)?;
                 if arms_live_refine(drafted, comp.refined, !comp.segments.is_empty(), from_timer) {
                     self.schedule_live_refine();
                 }
@@ -8207,6 +8507,7 @@ impl TextServiceFactory {
         // 2026-10-28: 入力を始めたときのキャレットの直前の字も残す (書き戻していなかったので、2 を Enter で確定してから .5 と打つと、5 を打ったときには
         // 直前の 2 が分からず 2。5 になっていた。10-24 に足したときからの抜け。B の写経 10-28)
         composition.char_before = comp.char_before;
+        composition.after_anchor = comp.after_anchor;
         composition.typed_valid = comp.typed_valid;
         composition.style_counted = comp.style_counted;
         composition.temp_ascii = comp.temp_ascii;

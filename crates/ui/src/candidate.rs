@@ -45,13 +45,61 @@ pub fn create_candidate_window(event_loop: &EventLoop<UserEvent>) -> Result<Wind
 /// 2026-11-06 (仕事 37): 足りない字を □ で出すフォント (Adobe NotDef、SIL Open Font License 1.1。crates/ui/THIRD_PARTY_AdobeNotDef.md)
 const NOTDEF_FONT: &[u8] = include_bytes!("../res/AND-Regular.otf");
 
-/// 表示側に渡す外観の値 (shared::AppearanceConfig を sanitized したもの) と、Windows のアクセントの色
+/// 表示側に渡す外観の値 (shared::AppearanceConfig を sanitized したもの) と、Windows のアクセントの色。
+/// 2026-11-25: 字体は、設定の名前 (GDI の名前) に加えて、DirectWrite の家族名と太さ (directwrite_face) も渡す
 pub fn appearance_json(appearance: &shared::AppearanceConfig, accent: &str) -> String {
     let a = appearance.sanitized();
+    let face = directwrite_face(&a.font);
+    let latin_face = directwrite_face(&a.latin_font);
     serde_json::json!({
         "font": a.font, "latinFont": a.latin_font, "fontSize": a.font_size, "theme": a.theme,
         "selectedColor": a.selected_color, "layout": a.layout, "fallback": a.fallback, "accent": accent,
+        "fontFamily": face.as_ref().map(|f| &f.0), "fontWeight": face.as_ref().map(|f| f.1),
+        "latinFontFamily": latin_face.as_ref().map(|f| &f.0),
     }).to_string()
+}
+
+/// 2026-11-25: 設定の字体の名前は GDI の名前 (字体の一覧は EnumFontFamiliesExW)。太さを名前に含む字体 (平成角ゴシック Std W7・Yu Gothic UI Semibold) は、
+/// 候補の窓 (WebView2。字体を DirectWrite の家族名と太さで引く) では、その名前のままでは当たらないか、同じ家族の細い字が選ばれ、太い字にならなかった。
+/// GDI の名前から DirectWrite の (家族名, 太さ) を引く。引いた字体の GDI の家族名がその名前でなければ (Windows が別の字体で代えた) None
+pub fn directwrite_face(gdi_name: &str) -> Option<(String, i32)> {
+    use windows::core::w;
+    use windows::Win32::Foundation::BOOL;
+    use windows::Win32::Graphics::DirectWrite::{
+        DWriteCreateFactory, IDWriteFactory, IDWriteLocalizedStrings, DWRITE_FACTORY_TYPE_SHARED, DWRITE_INFORMATIONAL_STRING_WIN32_FAMILY_NAMES,
+    };
+    use windows::Win32::Graphics::Gdi::LOGFONTW;
+    fn strings(names: &IDWriteLocalizedStrings) -> Vec<String> {
+        (0..unsafe { names.GetCount() }).filter_map(|i| {
+            let len = unsafe { names.GetStringLength(i) }.ok()? as usize;
+            let mut buffer = vec![0u16; len + 1];
+            unsafe { names.GetString(i, &mut buffer) }.ok()?;
+            Some(String::from_utf16_lossy(&buffer[..len]))
+        }).collect()
+    }
+    let wide: Vec<u16> = gdi_name.trim().encode_utf16().collect();
+    let mut logfont = LOGFONTW::default();
+    if wide.is_empty() || wide.len() >= logfont.lfFaceName.len() {
+        return None;
+    }
+    logfont.lfFaceName[..wide.len()].copy_from_slice(&wide);
+    unsafe {
+        let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
+        let font = factory.GetGdiInterop().ok()?.CreateFontFromLOGFONT(&logfont).ok()?;
+        let mut win32: Option<IDWriteLocalizedStrings> = None;
+        let mut exists = BOOL(0);
+        font.GetInformationalStrings(DWRITE_INFORMATIONAL_STRING_WIN32_FAMILY_NAMES, &mut win32, &mut exists).ok()?;
+        if !exists.as_bool() || !win32.is_some_and(|names| strings(&names).iter().any(|n| n.eq_ignore_ascii_case(gdi_name.trim()))) {
+            return None;
+        }
+        let names = font.GetFontFamily().ok()?.GetFamilyNames().ok()?;
+        let (mut index, mut found) = (0u32, BOOL(0));
+        names.FindLocaleName(w!("en-us"), &mut index, &mut found).ok()?;
+        let all = strings(&names);
+        let family = if found.as_bool() { all.get(index as usize) } else { all.first() }?.clone();
+        // 家族名も CSS に入るので、設定の名前と同じ決まりで字を限る
+        shared::safe_font_name(&family).then(|| (family, font.GetWeight().0))
+    }
 }
 
 pub fn create_candidate_webview<'a>(appearance: &str) -> Result<WebViewBuilder<'a>> {
@@ -97,6 +145,7 @@ const CANDIDATE_HTML: &str = r##"
                     }
                     :root {
                         --font: "Yu Gothic UI", "Meiryo UI", sans-serif;
+                        --font-weight: 400;
                         --size: 14px;
                         --desc-size: 12px;
                         --line: 1.35;
@@ -141,6 +190,7 @@ const CANDIDATE_HTML: &str = r##"
                     }
                     body {
                         font-family: var(--font);
+                        font-weight: var(--font-weight);
                         font-size: var(--size);
                         line-height: var(--line);
                         user-select: none;
@@ -244,8 +294,12 @@ const CANDIDATE_HTML: &str = r##"
                         const hexOk = (x) => typeof x === 'string' && /^#[0-9a-fA-F]{6}$/.test(x);
                         const name = (x) => (typeof x === 'string' && x !== '' ? JSON.stringify(x) : null);
                         const fonts = [];
+                        // 2026-11-25: DirectWrite の家族名 (fontFamily) を先に、設定の名前 (GDI の名前) をそのあとに。太さは fontWeight (W7 = 700)
+                        if (name(a.latinFontFamily)) fonts.push(name(a.latinFontFamily));
                         if (name(a.latinFont)) fonts.push(name(a.latinFont));
+                        if (name(a.fontFamily)) fonts.push(name(a.fontFamily));
                         fonts.push(name(a.font) || '"Yu Gothic UI"');
+                        root.setProperty('--font-weight', Number.isInteger(a.fontWeight) && a.fontWeight >= 100 && a.fontWeight <= 950 ? String(a.fontWeight) : '400');
                         // 補うフォントの並び: 書いていなければ今のまま (候補のフォントが今のままなら Meiryo UI、そのあと Windows が補う)。
                         // 止めの印があればそこで止め、無い字を □ で出す (絵文字だけは Segoe UI Emoji)。止めなければ並びのあとに Windows が補う
                         let stop = false;
@@ -364,3 +418,18 @@ const CANDIDATE_HTML: &str = r##"
                 </main>
             </body>
         </html>"##;
+
+#[cfg(test)]
+mod directwrite_tests {
+    use super::directwrite_face;
+
+    /// 2026-11-25: GDI の名前から DirectWrite の家族名と太さを引く (Windows に入っている字体で。太さを名前に含む Yu Gothic UI Semibold は 600)
+    #[test]
+    fn gdi_names_resolve_to_family_and_weight() {
+        assert_eq!(directwrite_face("Meiryo UI"), Some(("Meiryo UI".to_string(), 400)));
+        assert_eq!(directwrite_face("Yu Gothic UI Semibold"), Some(("Yu Gothic UI".to_string(), 600)));
+        assert_eq!(directwrite_face("Yu Gothic UI Light"), Some(("Yu Gothic UI".to_string(), 300)));
+        assert_eq!(directwrite_face("No Such Font HW"), None, "Windows が別の字体で代えたときは使わない");
+        assert_eq!(directwrite_face(""), None);
+    }
+}

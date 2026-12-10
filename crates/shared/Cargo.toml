@@ -1,6 +1,6 @@
 [package]
 name = "shared"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 resolver = "2"
 
@@ -34,4 +34,6 @@ features = [
     "Win32_Globalization",
     # 2026-11-10: 変換サーバーが落ちたときの報告にヒープを入れない (WerSetFlags。winsec::exclude_heap_from_error_reports)
     "Win32_System_ErrorReporting",
+    # 2026-11-27: 読めなかったファイルを控える名前の日時 (GetLocalTime。keep_unreadable)
+    "Win32_System_SystemInformation",
 ]

@@ -26,6 +26,11 @@ struct RegisteredNode: RegisteredNodeProtocol {
     let totalValue: PValue
     /// `composingText`の`input`で対応する範囲
     let inputRange: Range<Int>
+    /// azooKey-Windows (2026-12-04。本家 AzooKeyKanaKanjiConverter 5a9c4f6 の RegisteredNode の constraintMatchedUTF8Count・candidateUTF8Count の考え方を写す):
+    /// 制約つきの格子 (kana2lattice_all_with_prefix_constraint) の間だけ使う、始点からこのノードまでの表記の UTF-8 のバイト数と、そのうち制約と頭から一致したバイト数。
+    /// 経路の表記を毎回たどり直さずに、つなぐ語の分だけ照合するため。ほかの道で作ったノード・始点のノードは 0 のまま
+    var constraintTotal: Int = 0
+    var constraintMatched: Int = 0
 
     init(data: DicdataElement, registered: RegisteredNode?, totalValue: PValue, inputRange: Range<Int>) {
         self.data = data

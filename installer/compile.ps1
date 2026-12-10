@@ -1,10 +1,10 @@
 ﻿# HaniWord のインストーラー (haniword-setup-<版>.exe) を作る。scripts\release\package.py で ..\release を作ってから動かす。
-# 中身が SHA256SUMS.txt のとおりか・数えていないファイルが無いか・インストーラーに埋め込む停止用のコマンドが
+# 中身が SHA256SUMS.txt のとおりか・数えていないファイルが無いか・インストーラーに書く停止用の台本の SHA-256 が
 # stop_ime_for_update.ps1 と同じかを確かめてから、Inno Setup 6 (ISCC.exe、署名を確かめる) でコンパイルする。
-# 使い方: .\installer\compile.ps1 [-Version 0.1.1] [-Build <数字>] [-Out <出力先>]
+# 使い方: .\installer\compile.ps1 [-Version 0.1.2] [-Build <数字>] [-Out <出力先>]
 # 2026-10-29: -Build はインストール先のフォルダの名前 (Program Files\HaniWord\Releases\<版>-<ビルド>) に使う。既定はコンパイルした時刻。
 # ビルドごとに別のフォルダに入れるので、更新で使用中の IME 本体 (azookey.dll) を入れ替えずに済み、再起動が要らない
-param([string]$Version = "0.1.1", [string]$Build = (Get-Date -Format "yyyyMMddHHmm"), [string]$Out = "")
+param([string]$Version = "0.1.2", [string]$Build = (Get-Date -Format "yyyyMMddHHmm"), [string]$Out = "")
 $ErrorActionPreference = "Stop"
 if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw "Invalid version" }
 if ($Build -notmatch '^[0-9]{1,14}$') { throw "Invalid build" }
@@ -27,9 +27,10 @@ foreach ($line in $lines) {
 }
 if (@(Get-ChildItem $release -Recurse -File).Count -ne $lines.Count + 1) { throw "A file in release is not in SHA256SUMS.txt" }
 
-# 更新のときに古い版を止めるコマンドは、管理者権限で動くので base64 にしてインストーラーに埋め込む
-$stopBody = Get-Content "$installer\stop_ime_for_update.ps1" -Raw -Encoding utf8
-$expectedStop = '#define StopCommandEncoded "' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($stopBody)) + '"'
+# 更新のときに古い版を止める台本 (stop_ime_for_update.ps1) は管理者権限で動く。2026-12-01: 前は base64 にして -EncodedCommand で渡していた
+# (中身の読めないコマンドは、対策ソフトに疑われやすい)。今はインストーラーが台本を管理者だけが書ける Program Files\HaniWord に写し、
+# ここで書いた SHA-256 と照らしてから -File で動かす
+$expectedStop = '#define StopScriptSha256 "' + (Get-FileHash -LiteralPath "$installer\stop_ime_for_update.ps1" -Algorithm SHA256).Hash.ToLowerInvariant() + '"'
 if ([IO.File]::ReadAllText("$installer\generated_stop_command.iss").Trim() -cne $expectedStop) {
     [IO.File]::WriteAllText("$installer\generated_stop_command.iss", $expectedStop + "`r`n")
     "generated_stop_command.iss was updated from stop_ime_for_update.ps1"

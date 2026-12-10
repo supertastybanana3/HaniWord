@@ -36,6 +36,14 @@ public final class LatticeNode {
         RegisteredNode(data: self.data, registered: self.prevs[index], totalValue: value, inputRange: self.inputRange)
     }
 
+    /// azooKey-Windows (2026-12-04): 制約つきの格子で、経路の表記のバイト数と制約と一致したバイト数を持たせたノード (RegisteredNode.constraintTotal・constraintMatched)
+    func getRegisteredNode(_ index: Int, value: PValue, constraintMatched: Int, constraintTotal: Int) -> RegisteredNode {
+        var node = RegisteredNode(data: self.data, registered: self.prevs[index], totalValue: value, inputRange: self.inputRange)
+        node.constraintMatched = constraintMatched
+        node.constraintTotal = constraintTotal
+        return node
+    }
+
     /// 再帰的にノードを遡り、`CandidateData`を構築する関数
     /// - Returns: 文節単位の区切り情報を持った変換候補データのリスト。
     /// - Note: 最終的に`EOS`ノードにおいて実行する想定のAPIになっている。

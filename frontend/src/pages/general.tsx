@@ -260,7 +260,8 @@ const fromConfig = (data: any) => ({
     punctuationConvert: data.input.punctuation_convert ?? false,
     typoRepair: data.input.typo_repair ?? false,
     liveKeepRefined: data.input.live_keep_refined ?? true,
-    liveShortDictionary: data.input.live_short_dictionary ?? true,
+    // 2026-11-28: 短い入力も AI で変換するのが初期値 (項目の名前を替えた。前の版の live_short_dictionary は読まない)
+    liveShortDictionary: data.input.short_input_dictionary ?? false,
     // 2026-11-08 (仕事 45): カーソルの右の字も見て変換する (初期値オン)
     rightContext: data.input.right_context ?? true,
     // 2026-11-08 (仕事 12): 空白なしで打った英語の句に空白を入れる (初期値オン)
@@ -421,7 +422,7 @@ export const General = () => {
                     title="短い入力は辞書の変換のまま見せる"
                     description="ライブ変換で、短い入力 (読みが 6 字まで) は辞書の変換だけを見せ、手が止まっても変え直しません。AI の変換は Space の候補の一覧に混ぜます (一番上は見えていたもののまま)"
                     checked={input.liveShortDictionary}
-                    onChange={() => updateInput((i) => { i.live_short_dictionary = !input.liveShortDictionary; })}
+                    onChange={() => updateInput((i) => { i.short_input_dictionary = !input.liveShortDictionary; })}
                 />
                 <SwitchRow
                     icon={<Keyboard />}

@@ -1,6 +1,6 @@
 [package]
 name = "ui"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 
 [features]
@@ -33,4 +33,6 @@ features = [
     "Win32_System_Variant",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm",
+    # 2026-11-25: 設定の字体の名前 (GDI の名前) から、DirectWrite の家族名と太さを引く (候補の窓の字体)
+    "Win32_Graphics_DirectWrite",
 ]

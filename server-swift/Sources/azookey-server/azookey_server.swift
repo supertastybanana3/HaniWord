@@ -8,16 +8,25 @@ import ffi
 @MainActor var execURL = URL(filePath: "")
 /// Initialize で execURL (辞書・分野辞書の置き場所) が決まったら true
 @MainActor var execURLReady = false
+// 2026-11-27 (c/settings-safe): 初期値は、設定アプリと IME 本体の初期値 (shared の AppConfig) に合わせる (AI あり・上限 3・モデル zenz-v3.2-small.gguf)。
+// settings.json が読めないときは、この値で動く (前は AI 切り・上限 1 で、設定アプリの初期値と食い違っていた)
 @MainActor var config: [String : Any] = [
-    "enable": false,
+    "enable": true,
     "profile": "",
-    "inferenceLimit": 1,
-    "model": "zenz.gguf",
+    "inferenceLimit": 3,
+    "model": "zenz-v3.2-small.gguf",
     "modelVersion": "v3",
     "spaceAfterLatin": false,
     "greekLetters": true,
     "chemSubscript": true,
 ]
+
+/// 2026-11-27 (c/settings-safe): settings.json の zenzai.learning の値 → config["learning"] に置く値。
+/// 項目が無ければ nil (使う所の ?? true でオン。設定アプリは書かない)、真偽ならその値、型が違えば偽 (切る側に倒す)
+func learningSetting(_ raw: Any?) -> Bool? {
+    guard let raw else { return nil }
+    return (raw as? Bool) ?? false
+}
 
 @MainActor func zenzaiVersionMode(context: String) -> ConvertRequestOptions.ZenzaiVersionDependentMode {
     let profile = personalDataAllowed ? config["profile"] as! String : ""
@@ -67,7 +76,7 @@ import ffi
         textReplacer: sharedTextReplacer(),
         // zenzai
         zenzaiMode: wantsZenz && !zenzWarming() ? .on(
-            weight: execURL.appendingPathComponent((config["model"] as? String) ?? "zenz.gguf"),
+            weight: configuredZenzURL(),
             inferenceLimit: fast ? 1 : ((config["inferenceLimit"] as? Int) ?? 1),
             requestRichCandidates: true,
             personalizationMode: nil,
@@ -117,7 +126,8 @@ func constructCandidateString(candidate: Candidate, hiragana: String) -> String 
     defer { _ = retryFailedZenzPreloadIfNeeded() }
     if let appDataPath = ProcessInfo.processInfo.environment["APPDATA"] {
         let settingsPath = URL(filePath: appDataPath).appendingPathComponent("HaniWord/settings.json")
-        
+        // 2026-11-27 (c/settings-safe): 読めなかったわけ (無い・読めない・形が違う)。読めなかったら学習を止め、記録に 1 行残す (下)
+        var settingsProblem: String? = nil
         do {
             let data = try Data(contentsOf: settingsPath)
             if let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -174,9 +184,9 @@ func constructCandidateString(candidate: Candidate, hiragana: String) -> String 
                     config["greekCase"] = greekCaseSetting(inputDict["greek_case"])
                 }
 
-                if let learningValue = zenzaiDict["learning"] as? Bool {
-                    config["learning"] = learningValue
-                }
+                // 2026-11-27 (c/settings-safe): 学習は、項目が無ければオン (設定アプリは書かない。今までどおり)、真偽で読めればその値、
+                // 型が違えば ("no" など) 切る (前は読めない値を初期値のオンとして扱っていた)
+                config["learning"] = learningSetting(zenzaiDict["learning"])
 
                 if let limitValue = zenzaiDict["inference_limit"] as? Int {
                     config["inferenceLimit"] = limitValue
@@ -185,9 +195,18 @@ func constructCandidateString(candidate: Candidate, hiragana: String) -> String 
                 if let profileValue = zenzaiDict["profile"] as? String {
                     config["profile"] = profileValue
                 }
+            } else {
+                settingsProblem = "unexpected shape"
             }
         } catch {
             print("Failed to read settings: \(error)")
+            settingsProblem = FileManager.default.fileExists(atPath: settingsPath.path) ? "unreadable" : "missing"
+        }
+        // 2026-11-27 (c/settings-safe): 読めなかったら、学習を止める (学習を切っていた人の学習が、黙って始まらないように)。ほかの値は前に読めた値か初期値のまま。
+        // launcher がこの行を記録 (compat_log.txt) に書く。行には読めなかったわけだけを入れる (置き場の道は入れない)
+        if let problem = settingsProblem {
+            config["learning"] = false
+            FileHandle.standardError.write(Data("haniword-server: settings could not be read (\(problem)); using the default settings, and learning is stopped until the settings can be read\n".utf8))
         }
     }
     // 2026-10-20: 分野辞書のオン・オフも設定の変更 (update_config) ですぐ効くようにここで読み直す (Initialize の前は置き場所が決まっていないので何もしない)
@@ -361,6 +380,14 @@ func replacedDomainWords(_ data: [DicdataElement], base: [DicdataElement], boost
     return max(0, count(data) - count(base))
 }
 
+/// 2026-11-27: よく打つ分野 (focused) の優遇の表の語 (読みと表記の組) の数が、もとの並び (Zenzai の最終候補) より多い数。目印だけで有効な分野は数えない
+func focusedDomainWordGain(_ data: [DicdataElement], base: [DicdataElement], boosts: [DomainBoost]) -> Int {
+    let focused = boosts.filter(\.focused)
+    guard !focused.isEmpty else { return 0 }
+    func count(_ d: [DicdataElement]) -> Int { d.filter { e in focused.contains { $0.pairs.contains(e.ruby + "\t" + e.word) } }.count }
+    return max(0, count(data) - count(base))
+}
+
 /// 2026-10-30: よく打つ分野 (設定 input.domains_focus) の名前 (domain_<名前>)。名前の決まりは domains.txt と同じ (ファイル名に使える英小文字・数字・_ だけ)
 func focusedDomainIdentifiers(config: [String: Any]) -> Set<String> {
     Set(publishedDomainNames(((config["domainsFocus"] as? [String]) ?? []).joined(separator: "\n")).map { "domain_" + $0 })
@@ -424,6 +451,11 @@ func notationSkeleton(_ text: String) -> String {
     if env["AZK_VALUE_OVERRIDES"] != "0" { load(execURL.appendingPathComponent("value_overrides.tsv")) }
     for identifier in identifiers { load(domainDir.appendingPathComponent("\(identifier)_overrides.tsv")) }
     DicdataStore.valueOverrides = overrides
+    // 2026-11-27: 成句・四字熟語の表 (DLL の横の idiom_words.txt。1 行 = 読み<TAB>表記)。Zenzai の確かめで成句を残すのに使う (ZenzIdiomKeep.swift)
+    zenzIdiomEntries = zenzIdiomKeepEnabled ? loadIdiomEntries(execURL.appendingPathComponent("idiom_words.txt")) : []
+    idiomWordsByRuby = idiomVariants(zenzIdiomEntries)
+    // 2026-12-04: 送り仮名の本則の形と許容の形の組 (DLL の横の okurigana_honsoku.tsv。辞書だけの変換で許容の形を本則の形に。okurigana.swift)
+    okuriHonsokuPairs = loadOkuriHonsokuPairs(execURL.appendingPathComponent("okurigana_honsoku.tsv"))
 }
 
 @_silgen_name("Initialize")
@@ -1141,8 +1173,38 @@ struct FusionWeights {
     var dumpPath: String?
     var domainBonus: Float
     var domainSignals: Int
+    /// 2026-11-27: よく打つ分野の語の加点を、差し替えた候補 (印 d) だけでなく、ほかの候補 (辞書・Zenzai の途中の候補。印 c など) にも付ける。
+    /// 開発用のビルドの AZK_FOCUS_ANY_SRC=0 で外せる
+    var focusAnySource: Bool
     /// 2026-10-31: 文の頭で、頭の語が助詞の候補 (も|ビール) から引く点
     var headParticle: Float
+    /// 2026-11-25: 語数が Zenzai の最終候補と同じ候補にも、辞書の値の差 (sameDeadZone を超えた分) を効かせる重み。zenz の点の差が sameMargin 以内の候補だけ
+    var same: Float
+    var sameDeadZone: Float
+    var sameMargin: Float
+    /// 2026-11-25: 写しの罰。候補の中で同じ読みの同じ字の内容語をくり返すたびに引く点 (copy) と、左の文脈の終わりに同じ字がある内容語ごとに引く点 (copyContext)
+    var copy: Float
+    var copyContext: Float
+    /// 2026-12-04 (文の終わりの句、final_phrase.swift): 句の候補の辞書の値 (句を 1 語の項にした値) が Zenzai の最終候補より高い分に掛ける重みと、足す点の上限
+    var finalPhrase: Float
+    var finalPhraseCap: Float
+}
+
+/// 2026-11-25: 候補の中で、同じ読みの同じ字の内容語 (漢字を含む 2 字以上、読み 2 字以上。助詞・助動詞は除く) が前にも出ている数と、
+/// 左の文脈の終わり (40 字) に同じ字がある内容語の数。プールのどの候補にも同じくり返しがあれば、どの候補も同じだけ引かれて順は変わらない
+/// (別の同音の語の候補があるときだけ効く)
+func repeatedContentWords(_ data: [DicdataElement], left: String) -> (within: Int, context: Int) {
+    var seen: Set<String> = []
+    var within = 0
+    var context = 0
+    let tail = String(left.suffix(40))
+    for e in data where !(147...549).contains(e.lcid) && e.word.count >= 2 && e.ruby.count >= 2
+        && e.word.unicodeScalars.contains(where: { (0x4E00...0x9FFF).contains($0.value) }) {
+        let key = e.ruby + "\t" + e.word
+        if seen.contains(key) { within += 1 } else { seen.insert(key) }
+        if tail.contains(e.word) { context += 1 }
+    }
+    return (within, context)
 }
 
 /// 2026-10-31: 文の頭か (変換サーバーが知っている左の文脈が空か、文の終わりの字 (。！？.!? と改行) で終わる)。空白は読み飛ばす
@@ -1187,11 +1249,54 @@ let fusion: FusionWeights = {
         dumpPath: env["AZK_FUSION_DUMP"].flatMap { $0.isEmpty ? nil : $0 },
         domainBonus: f("AZK_DOMAIN_BONUS", 2.0),
         domainSignals: Int(f("AZK_DOMAIN_SIGNALS", 1)),
+        focusAnySource: env["AZK_FOCUS_ANY_SRC"] != "0",
         // 2 点: もびーるをかざる・もびーるがゆれる (差 0.9・1.2) が モビール になり、一般の文 3,675 文で変わるのは 1 区切り
         // (のうちは → 農地は)、くだけた例文 1,994 文で 0 (2026-10-31。3 点では でなるようになります が 出なる に崩れた)
-        headParticle: f("AZK_FUSION_HEAD_PARTICLE", 2)
+        headParticle: f("AZK_FUSION_HEAD_PARTICLE", 2),
+        same: f("AZK_FUSION_SAME", 0),
+        sameDeadZone: f("AZK_FUSION_SAME_DEADZONE", 3),
+        sameMargin: f("AZK_FUSION_SAME_MARGIN", 1.5),
+        copy: f("AZK_FUSION_COPY", 0),
+        copyContext: f("AZK_FUSION_COPY_CTX", 0),
+        // 2026-12-04: 重み 1・上限 3 点 (文の頭の助詞の 2 点と同じ桁。自作の 今一番気になるのは政治かな は、zenz の点で 1.8 負け、句を 1 語にした辞書の値で 3.0 勝つ)
+        finalPhrase: f("AZK_FUSION_FINAL_PHRASE", 1),
+        finalPhraseCap: f("AZK_FUSION_FINAL_PHRASE_CAP", 3)
     )
 }()
+
+/// 2026-11-27: 成句・四字熟語の表を読む (読みはカタカナにそろえる。表は上限つきで読む)
+func loadIdiomEntries(_ url: URL) -> Set<String> {
+    var idioms: Set<String> = []
+    for cols in BoundedTable.rows(url, columns: 2 ... 4, maxFieldLength: 64) where !cols[0].isEmpty && !cols[1].isEmpty {
+        idioms.insert(hiraganaToKatakana(cols[0]) + "\t" + cols[1])
+    }
+    return idioms
+}
+
+/// 2026-11-27: 融合で、Zenzai の最終候補の成句・四字熟語 (zenzIdiomEntries の語) を崩す候補は、ほかに候補があれば選ばない
+/// (Zenzai が残した 百年河清 を、融合が zenz の点の差で 100年火星 に戻していた)。開発用のビルドの AZK_ZENZ_IDIOM_FUSION=0 で外せる
+let idiomFusionGuard = devEnvironment["AZK_ZENZ_IDIOM_FUSION"] != "0"
+
+/// 成句・四字熟語の読みごとの表記。同じ読みで表記が 2 つ以上あるもの (李下に冠を正さず・李下に冠を整さず、喧々囂々・喧喧囂囂) をまとめる
+@MainActor var idiomWordsByRuby: [String: [String]] = [:]
+
+func idiomVariants(_ entries: Set<String>) -> [String: [String]] {
+    var out: [String: [String]] = [:]
+    for entry in entries {
+        let cols = entry.split(separator: "\t", maxSplits: 1).map(String.init)
+        if cols.count == 2 { out[cols[0], default: []].append(cols[1]) }
+    }
+    return out
+}
+
+/// 候補 text が、Zenzai の最終候補の成句・四字熟語をどれも含むか。idioms は成句ごとの、同じ読みの表記の並び (どれか 1 つを含めばよい。
+/// Zenzai が 李下に冠を整さず を残したとき、融合が 李下に冠を正さず の候補を選ぶのは止めない)
+/// 2026-11-28: 々 と同じ字のくり返しの違いだけの書き方 (唯々諾々・唯唯諾諾) も、同じ成句を含むと数える (表に片方の形しか無い成句でも)
+func keepsIdioms(_ text: String, idioms: [[String]]) -> Bool {
+    if idioms.isEmpty { return true }
+    let expanded = expandingIterationMark(text)
+    return idioms.allSatisfy { $0.contains { text.contains($0) || expanded.contains(expandingIterationMark($0)) } }
+}
 
 /// 融合採点: Zenzai が途中で作った候補・辞書だけの上位・切れ端を熟語に差し替えた候補・読み全体のカタカナを集め、
 /// zenz の対数確率と辞書の値などを足した点で選び直す。Zenzai の最終候補は必ずプールに入っている
@@ -1267,6 +1372,7 @@ let fusion: FusionWeights = {
     // Whole-reading katakana remains an explicit candidate, not a synthetic
     // automatic winner: treating a sentence as one noun discards its grammar.
     // 多すぎるときは Zenzai の最終候補と、辞書の値の上位を残す
+    let untrimmedPool = pool
     if pool.count > fusion.maxPool {
         let head = pool[0]
         let special = pool.dropFirst().filter { $0.src == "f" || $0.src == "k" || $0.src == "t" }
@@ -1309,6 +1415,18 @@ let fusion: FusionWeights = {
             add(Candidate(text: combined.map(\.word).joined(), value: zenzBest.value, correspondingCount: count, lastMid: zenzBest.lastMid, data: combined), "d")
         }
     }
+    // 2026-12-04 (文の終わりの句、final_phrase.swift): 読みが文の終わりの かな・かね などで、Zenzai の最終候補が句で終わらない (写真家な・予算兼ね) とき、
+    // 句の前の表記が最終候補と同じ句の候補がプールに無ければ、絞る前のプールから戻すか、最終候補の句の読みの所を句の 1 語にした候補を足す (印 p)
+    let phraseTarget = finalPhraseFusionTarget(hiragana: hiragana, zenzBest: zenzBest,
+        atSentenceEnd: finalParticleAtSentenceEnd(follower: conversionPartFollower, rightContext: rightContextEnabled() ? rightContextText : ""))
+    if let target = phraseTarget, !pool.contains(where: { target.candidateData($0.c) != nil }) {
+        if let kept = untrimmedPool.filter({ target.candidateData($0.c) != nil }).max(by: { $0.c.value < $1.c.value }) {
+            add(kept.c, "p")
+        } else if let alternative = finalPhraseAlternative(zenzBest, phrase: target.phrase, trailing: target.trailing,
+                                                           lookup: { finalPhraseLookup($0, context: context, fast: fast) }) {
+            add(alternative, "p")
+        }
+    }
     if pool.count == 1 && fusion.dumpPath == nil { return zenzBest }
     let t1 = Date()
     if fusionProf { FileHandle.standardError.write("FUSIONPROF beforeScore=\(Int(-t0.timeIntervalSinceNow * 1000))\n".data(using: .utf8)!) }
@@ -1328,33 +1446,61 @@ let fusion: FusionWeights = {
     // 2026-10-31: 自動の変換に選ばない語 (記号だけの語 〇・絵文字) を含む候補は、ほかに候補があれば選ばない。選んだあとでその語だけ別の字に替える
     // (replacingPictographs) ので、区切りがその語に合わせたまま残る (れいだい3へ: モデルの点は 〇第3へ が上で、〇 を 令 に替えて 令第3へ になっていた)
     // 2026-11-02: 形容動詞の「な」のすぐ後ろに助詞・句読点が付いた候補 (まず高価なと思う) も、ほかに候補があれば選ばない (adjectival_na.swift)
-    let selectable = pool.map { !$0.c.data.contains(where: isPictographElement) && !(adjectivalNaFilter && hasDanglingAdjectivalNa($0.c.data)) }
+    // 2026-11-27: Zenzai の最終候補の成句・四字熟語を崩す候補は、ほかに候補があれば選ばない (keepsIdioms)
+    let keptIdioms = zenzIdiomKeepEnabled && idiomFusionGuard
+        ? zenzBest.data.filter { zenzIdiomEntries.contains($0.ruby + "\t" + $0.word) }.map { idiomWordsByRuby[$0.ruby] ?? [$0.word] } : []
+    let selectable = pool.map { !$0.c.data.contains(where: isPictographElement) && !(adjectivalNaFilter && hasDanglingAdjectivalNa($0.c.data))
+        && keepsIdioms($0.c.text, idioms: keptIdioms) }
     let anySelectable = selectable.contains(true)
+    let zIndex = pool.firstIndex { $0.src == "z" } ?? 0
+    let zNoFrequency = zenzBest.data.contains { $0.value() <= -30 }
+    // 2026-12-04 (文の終わりの句): 句の候補は、句を 1 語の項にした並びで語数と辞書の値を数える (Zenzai の最終候補が句で終わるときは phraseTarget が nil)
+    let phraseData: [[DicdataElement]?] = pool.map { e in phraseTarget.flatMap { $0.candidateData(e.c) } }
     for (i, e) in pool.enumerated() {
         let learned = e.c.data.filter { $0.metadata.contains(.isLearned) }
         let learnedChars = learned.reduce(0) { $0 + $1.ruby.count }
         let fr = fragments(e.c)
-        let words = e.src == "k" ? 1 : e.c.data.count
+        let words = e.src == "k" ? 1 : (phraseData[i]?.count ?? e.c.data.count)
         // 辞書の値は、Zenzai の最終候補より語数が少ない候補 (切れ端を熟語にまとめた形) にだけ、差が latDeadZone を超えた分を効かせる。
         // 語数が同じ候補どうし (至難の業/至難の技、追及/追求) では辞書の値の壊れ (わざ→業 −30) や小差に引っ張られるので使わない
         let dv = values[i] - zValue
         var dvEffective = dv > fusion.latDeadZone ? dv - fusion.latDeadZone : (dv < -fusion.latDeadZone ? dv + fusion.latDeadZone : 0)
         if fusion.latFewerOnly && !(words < zWords) { dvEffective = 0 }
+        // 句の候補は lat でなく、句を 1 語にした辞書の値と最終候補の辞書の値の差 (上限つき) で比べる (final_phrase.swift)
+        let phraseGain = phraseData[i].map {
+            finalPhraseGain(converter.fusionPathValue($0) - zValue, weight: fusion.finalPhrase, cap: fusion.finalPhraseCap)
+        } ?? 0
+        if phraseData[i] != nil { dvEffective = 0 }
         // 分野の文脈なら、Zenzai の最終候補の語を分野の語に差し替えた候補 (src "d") にだけ domainBonus を足す。
         // ほかの候補に足すと、分野の語と一緒にほかの書き方 (とき/時・いう/言う) まで選び直してしまう (2026-10-21 法律の文 725→693)
         // 2026-10-31: 差し替えた語 1 つにつき足す (まとめて差し替えた候補 初項・公差 が、1 か所だけの候補 初稿・公差 と同じ加点で負けていた)
         let boosted = e.src == "d" ? max(1, replacedDomainWords(e.c.data, base: zenzBest.data, boosts: activeBoosts)) : 0
-        let score = lms[i] + fusion.lat * dvEffective + fusion.words * Float(words) + fusion.learn * Float(learned.count)
+        // 2026-11-27: よく打つ分野なら、差し替えた候補と同じ字面でもともと候補にあったもの (印 c のまま加点が付かなかった) や、
+        // 辞書の候補の分野の語 (光飽和点 の 点。差し替えた 光法和点 にだけ加点が付いていた) にも、よく打つ分野の語の数だけ加点する
+        // (数学をよく打つ: 数学の文 543 で良 3・悪 0、一般の文 1,000 で良 1・悪 0。よく打つ分野なしでは一般の文 1,000 で違い 0)
+        let focusGain = fusion.focusAnySource && e.src != "d" && e.src != "z"
+            ? focusedDomainWordGain(e.c.data, base: zenzBest.data, boosts: activeBoosts) : 0
+        // 2026-11-25: 語数が Zenzai の最終候補と同じ候補でも、zenz の点の差が小さく (sameMargin 以内)、辞書の値の差が大きい (sameDeadZone を超える) なら、
+        // その差を効かせる (pythonは + おれためしたけど: zenz は 折れ を 0.7 点だけ上にしたが、辞書の値は 俺 が 5.7 よい)。
+        // 頻度の無い語 (値 -30) を含む候補どうしでは使わない (至難の業/至難の技 の わざ→業 -30 のような値の壊れ)
+        var sameEffective: Float = 0
+        if fusion.same != 0 && i != zIndex && words == zWords && lms[zIndex] - lms[i] <= fusion.sameMargin
+            && !zNoFrequency && !e.c.data.contains(where: { $0.value() <= -30 }) {
+            sameEffective = dv > fusion.sameDeadZone ? dv - fusion.sameDeadZone : (dv < -fusion.sameDeadZone ? dv + fusion.sameDeadZone : 0)
+        }
+        let copies = fusion.copy != 0 || fusion.copyContext != 0 ? repeatedContentWords(e.c.data, left: left) : (within: 0, context: 0)
+        let score = lms[i] + fusion.lat * dvEffective + fusion.same * sameEffective
+            - fusion.copy * Float(copies.within) - fusion.copyContext * Float(copies.context) + fusion.words * Float(words) + fusion.learn * Float(learned.count)
             + (e.src == "z" ? fusion.zbest : 0) + (e.src == "k" ? fusion.kata : 0) + fusion.frag * Float(fr)
-            + (e.src == "t" ? 4.0 : 0) + fusion.domainBonus * Float(boosted)
-            - (startsWithParticleAtSentenceHead(e.c.data, left: left) ? fusion.headParticle : 0)
+            + (e.src == "t" ? 4.0 : 0) + fusion.domainBonus * Float(boosted + focusGain)
+            - (startsWithParticleAtSentenceHead(e.c.data, left: left) ? fusion.headParticle : 0) + phraseGain
         if score > bestScore && (selectable[i] || !anySelectable) {
             bestScore = score
             best = i
         }
         if fusion.dumpPath != nil {
             func esc(_ s: String) -> String { s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"").replacingOccurrences(of: "\n", with: "\\n").replacingOccurrences(of: "\r", with: "\\r").replacingOccurrences(of: "\t", with: "\\t") }
-            rows.append("{\"t\":\"\(esc(e.c.text))\",\"src\":\"\(e.src)\",\"lm\":\(lms[i]),\"v\":\(values[i]),\"v0\":\(e.c.value),\"w\":\(words),\"l\":\(learned.count),\"lc\":\(learnedChars),\"fr\":\(fr)}")
+            rows.append("{\"t\":\"\(esc(e.c.text))\",\"src\":\"\(e.src)\",\"lm\":\(lms[i]),\"v\":\(values[i]),\"v0\":\(e.c.value),\"w\":\(words),\"l\":\(learned.count),\"lc\":\(learnedChars),\"fr\":\(fr),\"se\":\(sameEffective),\"cw\":\(copies.within),\"cc\":\(copies.context),\"fp\":\(phraseGain)}")
         }
     }
     if let path = fusion.dumpPath {
@@ -1825,6 +1971,11 @@ func longReadingSplit(_ reading: String, aiPath: Bool = true) -> LongReadingSpli
     if let best = chosen, let fixed = keepingUserRegisteredWords(best, kanjiAfterKatakanaNames(best)) {
         chosen = fixed
     }
+    // 2026-12-04: 辞書だけの変換で、送り仮名を省いた許容の形 (延) を、同じ読み・同じ品詞の本則の形 (延べ) に (okurigana.swift)。
+    // 表記ゆれの向き (hyouki.swift) より前にかけるので、利用者が許容の形を選んだ記録があれば、そちらが勝つ
+    if dictionaryFixes, let best = chosen, let fixed = keepingUserRegisteredWords(best, okuriHonsokuApplied(best)) {
+        chosen = fixed
+    }
     // 2026-11-03: 表記ゆれの語を、利用者が選ぶ向きの形に (hyouki.swift。覚えた記録が無ければ替えない。仮表示・清書・Space の同じ所でかける)
     if let best = chosen, let fixed = keepingUserRegisteredWords(best, hyoukiApplied(best)) {
         chosen = fixed
@@ -1834,6 +1985,11 @@ func longReadingSplit(_ reading: String, aiPath: Bool = true) -> LongReadingSpli
         // 2026-11-22 (数字＋がつ): 数字のすぐ後ろのカタカナだけの助数詞 (11|ガツ) を、同じ読みのいちばん使われる助数詞の字 (月) に (辞書だけ。counters.swift)
         if dictionaryFixes, katakanaCounterFixEnabled, let best = chosen,
            let fixed = keepingUserRegisteredWords(best, replacingKatakanaCounterAfterDigit(best, topCounter: { bestSameReadingCounter($0, usage: counterCounts()) })) {
+            chosen = fixed
+        }
+        // 2026-11-29 (数字＋が＋ツ): 数字の次の 助詞＋1 字のカタカナ の継ぎはぎ (6|が|ツ) を、つないだ読みの助数詞の字 (月) に (辞書だけ。counters.swift の (2d))
+        if dictionaryFixes, counterPatchworkEnabled, let best = chosen,
+           let fixed = keepingUserRegisteredWords(best, replacingPatchworkCounterAfterDigit(best, topCounter: { bestSameReadingCounter($0, usage: counterCounts()) })) {
             chosen = fixed
         }
         if dictionaryFixes, let best = chosen,
@@ -1846,6 +2002,16 @@ func longReadingSplit(_ reading: String, aiPath: Bool = true) -> LongReadingSpli
     }
     // 2026-11-06 (仕事 36): 漢数字を先にする設定なら、かなで打った数詞の語 (1回/イッカイ) を漢数字に (仮表示・清書・Space の同じ所。counter_numerals.swift)
     if let best = chosen, let fixed = kanjiNumeralsApplied(best) {
+        chosen = fixed
+    }
+    // 2026-12-04 (文の終わりの句): 辞書だけの変換で、文の終わりの かな・かね などの読みを 名詞＋家＋な (写真家な) にしていたら、
+    // 句を終助詞 1 語の項にした辞書の値で比べ直す (final_phrase.swift)
+    if dictionaryFixes, let best = chosen,
+       let fixed = keepingUserRegisteredWords(best, finalPhraseDictionaryChosen(best, reading: hiragana,
+           atSentenceEnd: finalParticleAtSentenceEnd(follower: conversionPartFollower, rightContext: rightContextEnabled() ? rightContextText : ""),
+           others: converted.mainResults, lookup: { finalPhraseLookup($0, context: context, fast: fast) },
+           pathValue: { converter.fusionPathValue($0) })) {
+        debugWrite("final phrase \(hiragana) \(best.text) -> \(fixed.text)\n".data(using: .utf8)!)
         chosen = fixed
     }
     // 2026-11-06 (仕事 (4) と一緒の品詞の直し): 品詞に合わない漢字 (器械な形・高尚し) を、同じ読みでつながる語に (pos_mismatch.swift)
@@ -2254,7 +2420,15 @@ func longReadingSplit(_ reading: String, aiPath: Bool = true) -> LongReadingSpli
             remainders[length] = remainder
         } else {
             let restReading = String(hiragana.dropFirst(length))
-            let rest = converter.requestCandidates(directComposingText(restReading), options: getOptions(context: context + head.text, prediction: false, zenzai: false))
+            // 2026-11-25: 残りは、頭の語の右の品詞からつないで変換する (requestCandidatesAfterWord)。前は文頭から変換し直していたので、
+            // 形式名詞が文頭の形になり (わかる + はず → 分かるハズ・解るハズ、その + まま → そのママ、そういう + もの → そういう者)、一覧の頭に並んでいた
+            // (わかるはず の一覧の頭 5 つが全部 ハズ で、分かるはず は 5 番目までに無かった)。変換 (仮表示・Space) は前から左の語の品詞からつないでいる (仕事 49)。
+            // AZK_LIST_REST_LEFT=0 で前の形 (開発用のビルドだけ。測るため)
+            let restComposing = directComposingText(restReading)
+            let restOptions = { getOptions(context: context + head.text, prediction: false, zenzai: false) }
+            let rest = listRestFromHead
+                ? requestCandidatesAfterWord(restComposing, count: restComposing.input.count, rcid: head.data[0].rcid, options: restOptions)
+                : converter.requestCandidates(restComposing, options: restOptions())
             remainder = rest.mainResults.first(where: { $0.correspondingCount == restReading.count })?.text ?? restReading
             remainders[length] = remainder
         }
@@ -2289,12 +2463,16 @@ func longReadingSplit(_ reading: String, aiPath: Bool = true) -> LongReadingSpli
     func hasHiragana(_ text: String) -> Bool {
         text.unicodeScalars.contains { (0x3041...0x3096).contains($0.value) }
     }
+    // 2026-11-25: 常用外の字の表記の表 (core_rare_kanji) の語 (乃公 = おれ) は、漢字だけの語でも、ふつうの書き方 (ひらがな混じりの 折れ も) の後ろの段に。
+    // 前は漢字だけなので前の段に入り、表の値 (-17) が低くても おれ の一覧の 2 番目に出ていた (表の語の下げは一覧の 1 番目だけだった)。
+    // 利用者が選んで覚えた語は今までどおり。AZK_RARE_LIST=0 で前の並べ方 (開発用のビルドだけ。測るため)
     func wholeWordTier(_ candidate: Candidate) -> Int {
-        if candidate.data[0].value() <= -30 { return 2 }
+        if candidate.data[0].value() <= -30 { return 3 }
+        if rareListTier && candidate.data[0].metadata.contains(.isRareSpelling) && !candidate.data[0].metadata.contains(.isLearned) { return 2 }
         if listVerbTier && isDictionaryFormWord(candidate.data[0]) && candidate.data[0].value() > listVerbMinValue { return 0 }
         return hasHiragana(candidate.text) ? 1 : 0
     }
-    let wholeWords = (0...2).flatMap { tier in wholeWordsAll.filter { wholeWordTier($0) == tier } }
+    let wholeWords = (0...3).flatMap { tier in wholeWordsAll.filter { wholeWordTier($0) == tier } }
     var singleKanji: [String] = []
     var latin: [String] = []
     var singleKanjiShown = 0
@@ -2381,6 +2559,31 @@ func longReadingSplit(_ reading: String, aiPath: Bool = true) -> LongReadingSpli
             (hasPictograph(text) && !learnedSymbols.contains(text)) || avoidedSymbols.contains { text.contains($0) }
         }
         texts = texts.filter { !demoted($0) } + texts.filter(demoted)
+    }
+    // 2026-11-26: AI の最良が読みのかなのまま (はずだ・そのままにする) なら、読みのかなを一部カタカナにしただけの形 (ハズだ・そのママにする) が
+    // 一覧の頭 5 つにあれば、ほかの形の 5 番目の後ろへ (消さない)。窓では今の表示 (かな) が 1 番目に入るので、Space で次へ送ると 2 番目の
+    // カタカナの形に移っていた。カタカナが正しい語なら、AI の最良がカタカナになる。AZK_LIST_KANA_KATAKANA=0 で前の並べ方 (開発用のビルドだけ)
+    // 2026-11-27 (C、まとめ役 09:15): AI の最良が読みのかなそのもの (して・こんなんかもしれない) なら、読みのかなを一覧の先頭に置く
+    // (Zenzai が上位に選んだカタカナ語 (チェコ) を先頭に置くのと同じ。今までは 6. の段で末尾に回していた)。変換の 1 番と一覧の 1 番をそろえる:
+    // IME 本体が一覧の 1 番目をそのまま表示に使う場面 (つぎはぎの表示から一覧を開く・変換中に字を消す) で、して が 私て に替わっていた。
+    // AZK_LIST_HIRAGANA_HEAD=0 で前の並べ方 (開発用のビルドだけ)。下のカタカナの形を下げる直しと、条件の判定を 1 つにする
+    let neuralBestIsReading = neuralBest?.text == hiragana
+    if listHiraganaHead && neuralBestIsReading {
+        texts.removeAll { $0 == hiragana }
+        texts.insert(hiragana, at: 0)
+    }
+    if listKatakanaAfterKana, neuralBestIsReading {
+        let isKatakanaOfReading = { (t: String) in
+            t != hiragana && t.unicodeScalars.contains { (0x30A1...0x30FA).contains($0.value) } && t.toHiragana() == hiragana
+        }
+        // 先頭に置いた読みのかなは数に入れずに、ほかの形の頭 5 つを見る (先頭に置く前と同じ数え方)
+        let head = texts.first == hiragana ? 1 : 0
+        let moved = texts.dropFirst(head).prefix(5).filter(isKatakanaOfReading)
+        if !moved.isEmpty {
+            var rest = texts.filter { !moved.contains($0) }
+            rest.insert(contentsOf: moved, at: min(5 + head, rest.count))
+            texts = rest
+        }
     }
     return (texts, neural.mainResults + dictionary.mainResults)
 }
@@ -2698,6 +2901,17 @@ let dictionaryFormInflectableCids: Set<Int> = [
 let listVerbMinValue: PValue = -12
 /// 開発用の切り替え: AZK_LIST_VERB_TIER=0 で、基本形も後ろの段に (前の並べ方。測るため)
 let listVerbTier = devEnvironment["AZK_LIST_VERB_TIER"] != "0"
+
+/// 2026-11-25: 候補の一覧で、常用外の字の表記の表の語を、ふつうの書き方の後ろの段に置くか (AZK_RARE_LIST=0 で切る。開発用のビルドだけ)
+let rareListTier = devEnvironment["AZK_RARE_LIST"] != "0"
+
+/// 2026-11-25: 候補の一覧で、頭の語を入れ替えた組の残りを、頭の語の右の品詞からつないで変換するか (AZK_LIST_REST_LEFT=0 で切る。開発用のビルドだけ)
+let listRestFromHead = devEnvironment["AZK_LIST_REST_LEFT"] != "0"
+
+/// 2026-11-26: AI の最良がかなのとき、読みのかなをカタカナにしただけの形を一覧の頭から下げるか (AZK_LIST_KANA_KATAKANA=0 で切る。開発用のビルドだけ)
+let listKatakanaAfterKana = devEnvironment["AZK_LIST_KANA_KATAKANA"] != "0"
+/// 2026-11-27 (C): AI の最良が読みのかなそのものなら、読みのかなを一覧の先頭に置くか (AZK_LIST_HIRAGANA_HEAD=0 で切る。開発用のビルドだけ)
+let listHiraganaHead = devEnvironment["AZK_LIST_HIRAGANA_HEAD"] != "0"
 
 /// 動詞・形容詞の自立語の基本形か (乞う・問う・濃い。乞う の連用タ接続・濃う・斯う (副詞) は違う)
 func isDictionaryFormWord(_ e: DicdataElement) -> Bool {

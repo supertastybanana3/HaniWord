@@ -44,6 +44,49 @@ final class DigitCounterTests: XCTestCase {
         XCTAssertNil(preferringCounterAfterDigit(c([e("6", "6", 1285), e("会", "カイ", 1298)], -21.07), results: [far], usage: usage))
     }
 
+    /// 2026-11-29 (2d): 数字の次の 助詞＋1 字のカタカナ の継ぎはぎ (6|が|ツ) を、つないだ読みの助数詞の字 1 つに替える
+    let gatsuTop: (String) -> (word: String, value: PValue)? = { $0 == "ガツ" ? ("月", -13.21) : nil }
+
+    func testPatchworkAfterDigitBecomesTheCounter() {
+        let gatsu = c([e("6", "6", 1285), e("が", "ガ", 148), e("ツ", "ツ", 1285), e("に", "ニ", 151), e("は", "ハ", 261)], -30)
+        XCTAssertEqual(replacingPatchworkCounterAfterDigit(gatsu, topCounter: gatsuTop)?.text, "6月には")
+        let year = c([e("同年", "ドウネン", 1314), e("12", "12", 1285), e("が", "ガ", 148), e("ツ", "ツ", 1285), e("の", "ノ", 368)], -35)
+        XCTAssertEqual(replacingPatchworkCounterAfterDigit(year, topCounter: gatsuTop)?.text, "同年12月の")
+        // 長い文: 後ろの語・区切り・品詞と、候補の値は替えない
+        let tail = [e("に", "ニ", 151), e("は", "ハ", 261), e("、", "、", 1), e("英軍艦", "エイグンカン", 1285), e("の", "ノ", 368), e("来日", "ライニチ", 1285),
+                    e("計画", "ケイカク", 1285), e("が", "ガ", 148), e("報告", "ホウコク", 1285), e("され", "サレ", 600), e("た", "タ", 435)]
+        let long = c([e("同年", "ドウネン", 1314), e("6", "6", 1285), e("が", "ガ", 148), e("ツ", "ツ", 1285)] + tail, -80)
+        let fixed = replacingPatchworkCounterAfterDigit(long, topCounter: gatsuTop)
+        XCTAssertEqual(fixed?.text, "同年6月には、英軍艦の来日計画が報告された")
+        XCTAssertEqual(fixed?.data.count, long.data.count - 1)
+        XCTAssertEqual(fixed?.data[2].word, "月")
+        XCTAssertEqual(fixed?.data[2].ruby, "ガツ")
+        XCTAssertEqual(fixed?.data[2].lcid, 1300)
+        XCTAssertEqual(fixed?.data.suffix(tail.count).map(\.word), tail.map(\.word))
+        XCTAssertEqual(fixed?.data.suffix(tail.count).map(\.lcid), tail.map(\.lcid))
+        XCTAssertEqual(fixed?.value, long.value)
+        XCTAssertEqual(fixed?.correspondingCount, long.correspondingCount)
+        // 1 文に 2 か所 (7がツのつゆ及び9がツの → 7月のつゆ及び9月の)
+        let twice = c([e("7", "7", 1285), e("が", "ガ", 148), e("ツ", "ツ", 1285), e("の", "ノ", 368), e("つゆ", "ツユ", 1285), e("及び", "オヨビ", 1285),
+                       e("9", "9", 1285), e("が", "ガ", 148), e("ツ", "ツ", 1285), e("の", "ノ", 368)], -50)
+        let both = replacingPatchworkCounterAfterDigit(twice, topCounter: gatsuTop)
+        XCTAssertEqual(both?.text, "7月のつゆ及び9月の")
+        XCTAssertEqual(both?.data.count, twice.data.count - 2)
+    }
+
+    func testPatchworkLeavesOtherFormsAlone() {
+        // 6が出た: 助詞の次が 1 字のカタカナでない
+        XCTAssertNil(replacingPatchworkCounterAfterDigit(c([e("6", "6", 1285), e("が", "ガ", 148), e("出", "デ", 625), e("た", "タ", 435)], -25), topCounter: gatsuTop))
+        // つないだ読みの助数詞の字が無い (が＋ニ → ガニ)
+        XCTAssertNil(replacingPatchworkCounterAfterDigit(c([e("6", "6", 1285), e("が", "ガ", 148), e("ニ", "ニ", 1285)], -25), topCounter: gatsuTop))
+        // 数字が無い
+        XCTAssertNil(replacingPatchworkCounterAfterDigit(c([e("同年", "ドウネン", 1314), e("が", "ガ", 148), e("ツ", "ツ", 1285)], -25), topCounter: gatsuTop))
+        // 数字の次が助詞でない (ガ がカタカナの名詞)
+        XCTAssertNil(replacingPatchworkCounterAfterDigit(c([e("6", "6", 1285), e("ガ", "ガ", 1285), e("ツ", "ツ", 1285)], -25), topCounter: gatsuTop))
+        // カタカナが 2 字 (6|が|ツキ)
+        XCTAssertNil(replacingPatchworkCounterAfterDigit(c([e("6", "6", 1285), e("が", "ガ", 148), e("ツキ", "ツキ", 1285)], -25), topCounter: { _ in ("月", -13.21) }))
+    }
+
     /// 2026-11-22 (数字＋がつ): 数字のすぐ後ろのカタカナだけの助数詞 (11|ガツ) を、同じ読みのいちばん使われる助数詞の字に替える
     func v(_ word: String, _ ruby: String, _ cid: Int, _ value: Float) -> DicdataElement {
         DicdataElement(word: word, ruby: ruby, lcid: cid, rcid: cid, mid: 501, value: value)

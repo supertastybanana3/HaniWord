@@ -5,7 +5,7 @@
   #error Compile with installer\compile.ps1, which checks ..\release against its SHA256SUMS.txt first.
 #endif
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.1"
+  #define MyAppVersion "0.1.2"
 #endif
 #ifndef MyAppBuild
   #error Compile with installer\compile.ps1, which passes the build number (MyAppBuild).
@@ -94,6 +94,8 @@ Source: "..\release\bin\next_words\next_nb.hwn"; DestDir: "{#BinDir}\next_words"
 Source: "..\release\bin\next_words\next_is.hwn"; DestDir: "{#BinDir}\next_words"; Flags: ignoreversion; Check: LanguageChosen('nordic')
 Source: "..\release\bin\next_words\next_fi.hwn"; DestDir: "{#BinDir}\next_words"; Flags: ignoreversion; Check: LanguageChosen('nordic')
 Source: "..\release\files\*"; DestDir: "{#BinDir}\user-files"; Flags: ignoreversion recursesubdirs createallsubdirs
+; 2026-12-01: 更新の前に古い版を止める台本。PrepareToInstall が取り出し、Program Files\HaniWord に写して SHA-256 を照らしてから動かす (StopOldVersion)
+Source: "stop_ime_for_update.ps1"; Flags: dontcopy
 Source: "setup_tasks.ps1"; DestDir: "{commonpf64}\HaniWord"; Flags: ignoreversion
 Source: "remove_tasks.ps1"; DestDir: "{commonpf64}\HaniWord"; Flags: ignoreversion
 Source: "protect_user_data.ps1"; DestDir: "{commonpf64}\HaniWord"; Flags: ignoreversion
@@ -123,6 +125,8 @@ Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile
 ; 2026-10-19 (security review #4): アンインストーラーは管理者権限で動くので、利用者のフォルダ (%APPDATA%\HaniWord の学習・設定・
 ; 変換サーバー・モデル) は消さない。消し方は README に書く
 Type: files; Name: "{commonpf64}\HaniWord\launch.vbs"
+; 2026-12-01: StopOldVersion が写した停止用の台本 ([Files] で入れたものではないので、ここで消す)
+Type: files; Name: "{commonpf64}\HaniWord\stop_ime_for_update.ps1"
 ; 2026-10-29: 片付けきれていない前の版のフォルダ (Releases\<版>-<ビルド>) も消す
 Type: filesandordirs; Name: "{commonpf64}\HaniWord\Releases"
 Type: dirifempty; Name: "{commonpf64}\HaniWord"
@@ -136,6 +140,8 @@ var
   LanguagePage: TInputOptionWizardPage;
   // 専門分野のページに出した分野の名前 (DomainPage の並びと対応)
   ShownDomains: TStringList;
+  // 2026-12-01: 更新 (%APPDATA%\HaniWord\settings.json がある) なら、記号のページに「今の設定のまま」(4 番目) を出して初期値にする
+  SymbolKeep: Boolean;
 
 // 長押しのアクセント付きの文字の言語 (shared の LATIN_LANGUAGES と同じ順。LanguagePage の並びと対応)
 // 専門分野の辞書の名前と、ページに出す名前 (shared の DOMAIN_NAMES と同じ順)。配る一式の domains.txt に無い分野は出さない。
@@ -151,7 +157,7 @@ var
   Names, Labels: TStringList;
   I: Integer;
 begin
-  DownloadPage := CreateDownloadPage('変換の AI モデルを取得しています', 'Hugging Face の作者の公開場所から zenz-v3.2-small (約 74MB) を取得します', nil);
+  DownloadPage := CreateDownloadPage('変換の AI モデルを取得しています', 'Hugging Face の作者の公開場所から zenz-v3.2-small (約 74MB) を取得します。変換の AI モデルは HaniWord が手を加えたもの（CC BY-SA 4.0、元は Miwa-Keita 氏の zenz-v3.2-small）', nil);
   // 2026-10-20: 急ぐ人は「おすすめの設定ですぐ使う」で設定のページを全部飛ばせる
   SetupModePage := CreateInputOptionPage(wpWelcome, 'セットアップの方法', 'セットアップの方法を選んでください',
     '設定はあとから変更できます。', True, False);
@@ -182,7 +188,14 @@ begin
   SymbolPage.Add('全角 (！？（）：＃)');
   SymbolPage.Add('半角 (!?():#)');
   SymbolPage.Add('！？～ だけ全角、ほかは半角');
-  SymbolPage.Values[0] := True;
+  // 2026-12-01: 更新のときは今の記号ごとの設定を初期値で上書きしないように、「今の設定のまま」を足して選んでおく
+  // (前は「設定を選んでから使う」で更新すると、初期値の 全角 が記号ごとに変えた設定を置き換えていた)
+  SymbolKeep := FileExists(ExpandConstant('{userappdata}\HaniWord\settings.json'));
+  if SymbolKeep then begin
+    SymbolPage.Add('今の設定のまま');
+    SymbolPage.Values[3] := True;
+  end else
+    SymbolPage.Values[0] := True;
   // 2026-10-20: 既定は英語だけ (長押しで思いがけず候補が出ないように)。ほかの言語は選んだときだけ
   LanguagePage := CreateInputOptionPage(SymbolPage.ID, '外国語の入力', '使う言語にチェックを入れてください',
     'キーの長押しで é ñ ü などを入力できます。あとから設定で変更できます。', False, True);
@@ -211,15 +224,17 @@ begin
     or ((PageID = DomainPage.ID) and (ShownDomains.Count = 0));
 end;
 
-// 記号のページで選んだもの (install_user_files.ps1 の -Symbols)。おすすめの設定なら空 (初期値のまま)
+// 記号のページで選んだもの (install_user_files.ps1 の -Symbols)。おすすめの設定か「今の設定のまま」なら空 (設定を変えない)
 function SymbolPreset: String;
 begin
   Result := '';
-  if not QuickSetup then begin
-    if SymbolPage.Values[1] then Result := 'half'
-    else if SymbolPage.Values[2] then Result := 'marks'
-    else Result := 'full';
-  end;
+  if QuickSetup then exit;
+  // 4 番目 (今の設定のまま) は更新のときだけある。無いときは読まない
+  if SymbolKeep then
+    if SymbolPage.Values[3] then exit;
+  if SymbolPage.Values[1] then Result := 'half'
+  else if SymbolPage.Values[2] then Result := 'marks'
+  else Result := 'full';
 end;
 
 // 言語のページで選んだもの (install_user_files.ps1 の -Languages、コンマ区切り)。おすすめの設定か、選ばなければ空
@@ -302,6 +317,26 @@ begin
     '', SW_HIDE, ewWaitUntilTerminated, ExitCode) and (ExitCode = 0);
 end;
 
+// 2026-12-01: 更新の前に、入っている版の IME のプロセスを止める。前は台本を base64 にして powershell -EncodedCommand で渡していた
+// (中身の読めないコマンドは、対策ソフトに疑われやすい)。台本を {tmp} に取り出し、管理者だけが書ける Program Files\HaniWord に写して、
+// 写した方の SHA-256 がコンパイルのときの値 (StopScriptSha256) と同じときだけ -File で動かす (照らしたあとは、管理者でないプロセスは書き換えられない)
+function StopOldVersion(var ExitCode: Integer): Boolean;
+var
+  Target: String;
+begin
+  Result := False;
+  ExtractTemporaryFile('stop_ime_for_update.ps1');
+  Target := ExpandConstant('{commonpf64}\HaniWord\stop_ime_for_update.ps1');
+  if not ForceDirectories(ExtractFileDir(Target)) then exit;
+  if not CopyFile(ExpandConstant('{tmp}\stop_ime_for_update.ps1'), Target, False) then exit;
+  if CompareText(GetSHA256OfFile(Target), '{#StopScriptSha256}') <> 0 then begin
+    DeleteFile(Target);
+    exit;
+  end;
+  Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + Target + '"', '', SW_HIDE, ewWaitUntilTerminated, ExitCode);
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ExitCode: Integer;
@@ -312,8 +347,7 @@ begin
       'HaniWord を使う管理者のアカウントでサインインしてから、もう一度インストーラーを実行してください。';
     exit;
   end;
-  if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-      '-NoProfile -EncodedCommand {#StopCommandEncoded}', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) then
+  if not StopOldVersion(ExitCode) then
     Result := 'HaniWord の更新準備を開始できませんでした。'
   else if ExitCode <> 0 then
     Result := 'HaniWord のサーバーを停止できませんでした。入力を終えてからもう一度試してください。';
@@ -402,6 +436,12 @@ begin
     WizardForm.StatusLabel.Caption := '変換サーバーと辞書を置いています...';
     if not CopyFile(ExpandConstant('{tmp}\zenz-v3.2-small.gguf'), ExpandConstant('{#BinDir}\user-files\zenz-v3.2-small.gguf'), False) then
       RaiseException('Could not stage the conversion model.');
+    // 2026-12-10 (点検): 写した先 (管理者しか書けない Program Files の下) で SHA-256 を確かめ直す。{tmp} は管理者でない同じ利用者も書けるので、
+    // 取得のときに確かめたあと、写す前に差し替えられることがある
+    if CompareText(GetSHA256OfFile(ExpandConstant('{#BinDir}\user-files\zenz-v3.2-small.gguf')), '{#ModelSha256}') <> 0 then begin
+      DeleteFile(ExpandConstant('{#BinDir}\user-files\zenz-v3.2-small.gguf'));
+      RaiseException('The conversion model changed after it was checked.');
+    end;
     if not ExecAsOriginalUser(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
         '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{commonpf64}\HaniWord\install_user_files.ps1') +
         '" -Payload "' + ExpandConstant('{#BinDir}\user-files') + '"' + ChoiceArguments, '', SW_HIDE, ewWaitUntilTerminated, ExitCode) then

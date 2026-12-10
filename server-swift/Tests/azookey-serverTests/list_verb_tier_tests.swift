@@ -37,4 +37,23 @@ final class ListVerbTierTests: XCTestCase {
             XCTAssertTrue(list.prefix(15).contains(verb), "\(reading) \(list.prefix(16))")
         }
     }
+
+    /// 2026-11-25: 頭を入れ替えた組の残りは、頭の語の右の品詞からつなぐ。わかるはず の一覧の頭 5 つに 分かるはず が入り、
+    /// 残りを文頭の形にした 分かるハズ より前に来る (前は頭 5 つが全部 ハズ だった)。辞書の置き場があるときだけ
+    @MainActor
+    func testRestAfterTheHeadKeepsFormalNounsInKana() throws {
+        guard let stage = ProcessInfo.processInfo.environment["AZK_QUESTION_KA_STAGE"] else {
+            throw XCTSkip("Run with an isolated dictionary stage")
+        }
+        stage.withCString { initialize(path: $0, use_zenzai: false) }
+        var count: Int32 = 0
+        let listed = "わかるはず".withCString { r in "".withCString { c in
+            list_candidates(hiraganaPtr: r, contextPtr: c, lengthPtr: &count)
+        } }
+        let list = (0..<Int(count)).compactMap { i in listed[i].map { String(cString: $0.pointee.text) } }
+        XCTAssertTrue(list.prefix(5).contains("分かるはず"), "\(list.prefix(8))")
+        if let kana = list.firstIndex(of: "分かるはず"), let katakana = list.firstIndex(of: "分かるハズ") {
+            XCTAssertLessThan(kana, katakana, "\(list.prefix(8))")
+        }
+    }
 }

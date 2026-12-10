@@ -33,6 +33,16 @@ final class LearnGuardTests: XCTestCase {
         XCTAssertFalse(risky("教室に", "キョウシツニ"))
         // 表記の書き分けの組の字は (A)・(C) では危なくない
         XCTAssertFalse(risky("事", "コト"))
+        // 2026-11-27: (A) の書き分けの除外は、覚えた語が助詞・助動詞 (品詞の番号 147〜549) のときだけ。組に載る内容語 (で|出 の動詞の連用形・ね|値・の|野) は危ない
+        let groups: Set<String> = ["事", "出", "値", "野", "迄"]
+        XCTAssertTrue(isRiskyLearnedElement(word: "出", ruby: "デ", lcid: 622, rare: rare, hyouki: groups, inDictionary: inDictionary))
+        XCTAssertTrue(isRiskyLearnedElement(word: "値", ruby: "ネ", lcid: 1285, rare: rare, hyouki: groups, inDictionary: inDictionary))
+        XCTAssertTrue(isRiskyLearnedElement(word: "野", ruby: "ノ", lcid: 1285, rare: rare, hyouki: groups, inDictionary: inDictionary))
+        XCTAssertFalse(isRiskyLearnedElement(word: "迄", ruby: "マデ", lcid: 300, rare: rare, hyouki: groups, inDictionary: inDictionary))
+        XCTAssertFalse(isRiskyLearnedElement(word: "事", ruby: "コト", lcid: 1285, rare: rare, hyouki: groups, inDictionary: inDictionary))
+        XCTAssertTrue(isRiskyLearnedElement(word: "迄", ruby: "マデ", lcid: 1285, rare: rare, hyouki: groups, inDictionary: inDictionary))
+        // 品詞が分からなければ前の形 (書き分けの組の字は外す)
+        XCTAssertFalse(isRiskyLearnedElement(word: "出", ruby: "デ", rare: rare, hyouki: groups, inDictionary: inDictionary))
         // 2026-11-22: (B) は字だけで外さない (痴呆 は書き分けの組に載るが、勝つ語 地方 とは別の語)
         XCTAssertTrue(isRiskyLearnedElement(word: "痴呆", ruby: "チホウ", rare: ["ちほう\t痴呆"], hyouki: ["痴呆"], inDictionary: inDictionary))
         // 表がまだ読めていなければ (B) と書き分けの除外はかけない

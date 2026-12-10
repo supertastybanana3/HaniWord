@@ -156,6 +156,39 @@ func replacingKatakanaCounterAfterDigit(_ chosen: Candidate, topCounter: (String
                      lastMid: chosen.lastMid, data: replaced)
 }
 
+/// 2026-11-29 (2d) 辞書だけの変換で、数字 (算用数字・漢数字) の次が助詞で、その次が 1 字のカタカナの語の継ぎはぎ (6|が|ツ。が は助詞 148、
+/// ツ は読みをそのままカタカナにした 1 字) なら、2 語を、つないだ読み (ガツ) の助数詞の字 1 つ (topCounter。(2c) と同じ、同じ読みの漢字の助数詞で
+/// 回数 1,000 以上の字が 1 つだけならその字。月) に替える (同年6がツには → 同年6月には)。後ろの語・区切り・品詞は替えない。
+/// 月 (ガツ、助数詞) は −13.21 と、ほかの助数詞 (日 −5.43・時 −7.32) より低く、が (−1.46) ＋ ツ の道に負けていた (dev の 1,000 文のうち 34 文、仮表示に出る)。
+/// 数字の次が助詞でも、その次が 1 字のカタカナでなければ替えない (6が出た)。つないだ読みの助数詞の字が無いか 2 つ以上あれば替えない。
+/// 前の形 (候補の並びから「数字＋助数詞」の候補を探して替える) は、後ろの字がまったく同じ候補が並びに無い長い文で効かず、34 文のうち 9 文だけだった
+/// 比べるための開発用の切り替え: AZK_COUNTER_PATCHWORK=0 で前の形
+let counterPatchworkEnabled = devEnvironment["AZK_COUNTER_PATCHWORK"] != "0"
+
+func replacingPatchworkCounterAfterDigit(_ chosen: Candidate, topCounter: (String) -> (word: String, value: PValue)?) -> Candidate? {
+    // 1 文に 2 か所以上あれば全部替える (7がツのつゆ及び9がツの → 7月のつゆ及び9月の。前は最初の 1 か所だけを替えていた)
+    var data = chosen.data
+    var changed = false
+    var k = 0
+    while k + 2 < data.count {
+        if isDigitText(data[k].word) || isNumeralText(data[k].word) {
+            let particle = data[k + 1], piece = data[k + 2]
+            if CIDData.isJoshi(cid: particle.lcid), piece.lcid != counterCID, piece.word.count == 1, isKatakanaOnly(piece.word),
+               let top = topCounter(particle.ruby + piece.ruby), top.word.unicodeScalars.contains(where: { (0x4E00...0x9FFF).contains($0.value) }) {
+                data.replaceSubrange((k + 1)...(k + 2), with: [DicdataElement(word: top.word, ruby: particle.ruby + piece.ruby, lcid: counterCID, rcid: counterCID,
+                                                                              mid: piece.mid, value: top.value)])
+                changed = true
+                k += 2   // 替えた助数詞の次から続きを探す
+                continue
+            }
+        }
+        k += 1
+    }
+    guard changed else { return nil }
+    return Candidate(text: data.map(\.word).joined(), value: chosen.value, correspondingCount: chosen.correspondingCount,
+                     lastMid: chosen.lastMid, data: data)
+}
+
 /// (2c) の替える先: 読み (カタカナ) が同じ助数詞のうち、漢字を含み、助数詞として数えた表 (usage) で minimum 回以上の字が 1 つだけなら、その字と辞書の値。
 /// 2 つ以上あれば nil (11-22 C の見直し: ショク → 色 (ほかに 食)・ダン → 弾 (段・団)・カン → 巻 (貫・冠)・タマ → 球 (玉) のように、
 /// 回数の 1 番の字は意味の違う字になりうる。替える前のカタカナは「変換しきれていない」と見えるが、替えると違う漢字が正しそうに見える)

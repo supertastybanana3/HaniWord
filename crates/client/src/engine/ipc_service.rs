@@ -60,6 +60,10 @@ impl Breaker {
             self.until_ms.store(0, Ordering::Relaxed);
         }
     }
+    /// 2026-11-27: 少なくとも until まで控える (裏の確かめがまだ答えをもらえないあいだ、キーが自分で問い合わせて止まらないように)
+    fn hold_until(&self, until: u64) {
+        self.until_ms.fetch_max(until, Ordering::Relaxed);
+    }
 }
 
 /// 2026-10-29: 直近に測った AI の変換・読みの採点の速さと、測った時刻。遅い PC (AI を CPU で動かす) では、打っている途中の AI
@@ -123,6 +127,8 @@ pub(crate) struct Health {
     ui_failures: AtomicU64,
     pub(crate) ai: SlowMark,
     scoring: SlowMark,
+    /// 2026-11-27: 控えているあいだ、裏で変換サーバーが答えるかを確かめているか (確かめるスレッドは 1 本だけ)
+    recovering: AtomicBool,
 }
 
 impl Health {
@@ -132,7 +138,8 @@ impl Health {
     }
 
     const fn new() -> Self {
-        Self { server: Breaker::new(), ui: Breaker::new(), ui_failures: AtomicU64::new(0), ai: SlowMark::new(), scoring: SlowMark::new() }
+        Self { server: Breaker::new(), ui: Breaker::new(), ui_failures: AtomicU64::new(0), ai: SlowMark::new(), scoring: SlowMark::new(),
+            recovering: AtomicBool::new(false) }
     }
 }
 
@@ -205,6 +212,8 @@ pub(crate) struct Reconnect {
     failures: AtomicU32,
     /// 裏で試している最中か、裏でつながったものを UI スレッドがまだ受け取っていない (そのあいだは次を始めない。レビュー M5)
     in_flight: AtomicBool,
+    /// 2026-12-10: 試さない (管理者として動くアプリの中。host_may_connect)。立てたら、つながっていない扱いのまま、つなぎ直しを始めない
+    refused: AtomicBool,
 }
 
 const RECONNECT_FIRST_MS: u64 = 2000;
@@ -213,10 +222,16 @@ const RECONNECT_MAX_MS: u64 = 10_000;
 
 impl Reconnect {
     pub(crate) const fn new() -> Self {
-        Self { disconnected: AtomicBool::new(false), next_ms: AtomicU64::new(0), failures: AtomicU32::new(0), in_flight: AtomicBool::new(false) }
+        Self { disconnected: AtomicBool::new(false), next_ms: AtomicU64::new(0), failures: AtomicU32::new(0), in_flight: AtomicBool::new(false),
+               refused: AtomicBool::new(false) }
     }
     fn disconnected(&self) -> bool {
         self.disconnected.load(Ordering::Acquire)
+    }
+    /// 2026-12-10: このプロセスではつながない。サーバーが返事をしない間と同じ扱い (キーは IME 本体だけでひらがなに) のまま、つなぎ直しも試さない
+    fn refuse(&self) {
+        self.refused.store(true, Ordering::Release);
+        self.disconnected.store(true, Ordering::Release);
     }
     fn failed_at_activation(&self, now: u64) {
         self.failures.store(0, Ordering::Relaxed);
@@ -230,6 +245,9 @@ impl Reconnect {
     }
     /// 試してよければ、試している印を付けて true (裏で試しているあいだ・受け取られるのを待っているあいだ・間を空けているあいだは false)
     fn begin(&self, now: u64) -> bool {
+        if self.refused.load(Ordering::Acquire) {
+            return false;
+        }
         self.disconnected() && now >= self.next_ms.load(Ordering::Relaxed)
             && self.in_flight.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_ok()
     }
@@ -358,9 +376,35 @@ impl Handover {
     }
 }
 
+/// 2026-12-10 (点検、作者の決め「案 1」): 変換サーバーにつないでよいプロセスか。管理者として動く (昇格した) アプリの中ではつながない。
+/// 変換サーバーと置き場は利用者が書ける所にあり、昇格していない同じ利用者のプロセスが差し替えられるので、つなぐと昇格したアプリの
+/// 打ちかけと前後の文が昇格していない側へ渡りうる。つながないあいだは、サーバーが返事をしない間と同じく IME 本体だけでひらがなを打つ。
+/// 昇格を読めなければ昇格とみる (is_elevated)。囲いの中のアプリ (AppContainer) は昇格でないので、今までどおりつなぐ
+pub fn host_may_connect() -> bool {
+    #[cfg(test)]
+    if let Some(elevated) = ELEVATED_FOR_TESTS.with(|c| c.get()) {
+        return !elevated;
+    }
+    static ELEVATED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*ELEVATED.get_or_init(shared::winsec::is_elevated)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ELEVATED_FOR_TESTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Activate で呼ぶ。つなげなければ None (つなぎ直すまでは、サーバーが返事をしない間と同じ扱い)。
 /// compat_log.txt (いつも) と client.log (動作確認のログを有効にしているとき) に 1 行残す (打った文字は書かない)
 pub fn connect_at_activation() -> Option<IPCService> {
+    // 2026-12-10: 管理者として動くアプリの中ではつながず、つなぎ直しも試さない (host_may_connect)
+    if !host_may_connect() {
+        HANDOVER.connection.refuse();
+        let line = "activate: elevated host; not connecting to the conversion server (keys go in as hiragana)";
+        crate::guard::record(line);
+        crate::debug_log::write(line);
+        return None;
+    }
     match IPCService::new() {
         Ok(ipc) => {
             drop(HANDOVER.mark_connected());
@@ -392,10 +436,69 @@ pub fn install(ipc: IPCService) {
     drop(discarded);
 }
 
+/// 2026-11-27 (ひらがなに落ちたまま戻らない件): 変換サーバーが返事をしなかったので控えているあいだ、裏のスレッドで 1 秒ごとに軽い問い合わせ
+/// (辞書だけの あ の変換。書きかけの状態には触れない) を送り、答えたらその場で控えを解く。答えないあいだは控えを延ばす (キーが自分で問い合わせて止まらない)。
+/// 前は控える間 (3・6・12・24・30 秒) が明けるまで待ち、明けたあとの最初のキーでまた 2 秒止まっていた。重い PC では、変換サーバーが答えるようになっても
+/// 最大 30 秒ひらがなのままで、Win+Space で IME を読み込み直しても控える印は消えなかった (つなぎ直しても同じ印を見る)。
+/// 通信路はそのまま使う (変換サーバーが落ちて起動し直したときも、tonic の通信路は次の問い合わせでつなぎ直す。11-27 の試験で、同じ通信路で戻ることを確かめた)。
+/// 2 分たっても答えなければやめる (控える間が明けたら、今までどおりキーで問い合わせる)
+const RECOVERY_EVERY: Duration = Duration::from_millis(1000);
+const RECOVERY_WAIT: Duration = Duration::from_millis(1000);
+const RECOVERY_GIVE_UP: Duration = Duration::from_secs(120);
+
+/// 控えていて、まだ確かめていなければ、裏で確かめ始める。始めたら true
+fn recover_in_background(ipc: IPCService, health: &'static Health) -> bool {
+    if !health.server.open() || health.recovering.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    let spawned = std::thread::Builder::new().name("haniword-recover".into()).spawn(move || {
+        struct Done(&'static Health);
+        impl Drop for Done {
+            fn drop(&mut self) {
+                self.0.recovering.store(false, Ordering::Release);
+            }
+        }
+        let _done = Done(health);
+        let mut ipc = ipc;
+        let started = std::time::Instant::now();
+        while started.elapsed() < RECOVERY_GIVE_UP {
+            std::thread::sleep(RECOVERY_EVERY);
+            // ほかの道筋 (控える間が明けたあとのキー) で答えをもらった
+            if !health.server.open() {
+                return;
+            }
+            if ipc.answers_within(RECOVERY_WAIT) {
+                health.server.succeeded();
+                let line = "the conversion server answers again; converting again";
+                crate::guard::record(line);
+                crate::debug_log::write(line);
+                return;
+            }
+            health.server.hold_until(now_ms() + (RECOVERY_EVERY + RECOVERY_WAIT).as_millis() as u64 + 500);
+        }
+    });
+    if spawned.is_err() {
+        health.recovering.store(false, Ordering::Release);
+    }
+    spawned.is_ok()
+}
+
+/// 2026-11-27: キー・フォーカスの移りで呼ぶ。変換サーバーの返事を控えていれば、裏で答えるかを確かめ始める
+fn recover_if_needed() {
+    if !HEALTH.server.open() || HEALTH.recovering.load(Ordering::Acquire) {
+        return;
+    }
+    let Ok(state) = super::state::IMEState::get() else { return };
+    let Some(ipc) = state.ipc_service.clone() else { return };
+    drop(state);
+    recover_in_background(ipc, &HEALTH);
+}
+
 /// 2026-10-28: Activate でつなげていなければ、つなぎ直す (キー・フォーカスの移りのたびに呼ぶ)。
 /// 2026-10-29: UI スレッドでは待たない。裏でつながっていれば受け取り、まだなら (間が空いていて、裏で試していなければ) 裏のスレッドで 1 回試す。
 /// つながったことと、つなぎ直しの最初の失敗だけを compat_log.txt・client.log に残す
 pub fn reconnect_if_needed() {
+    recover_if_needed();
     if !HANDOVER.connection.disconnected() {
         return;
     }
@@ -805,11 +908,21 @@ fn open_pipe(base: &str, executable: &str) -> std::io::Result<tokio::net::window
 
 impl IPCService {
     pub fn new() -> Result<Self> {
+        // 2026-12-10: 管理者として動くアプリの中ではつながない (host_may_connect)。つなぐ道のどこから呼ばれても
+        if !host_may_connect() {
+            anyhow::bail!("elevated host: the conversion server is not used");
+        }
         Self::new_for("haniword_server", "haniword_ui")
     }
 
     fn new_for(server_base: &str, ui_base: &str) -> Result<Self> {
         Self::new_with(server_base, "azookey-server.exe", ui_base, "ui.exe", &HEALTH)
+    }
+
+    /// 試験で、隔離した本物の変換サーバー (security-probe 版の AZK_TEST_PIPE の名前) につなぐ
+    #[cfg(test)]
+    pub(crate) fn new_for_tests(server_base: &str, ui_base: &str) -> Result<Self> {
+        Self::new_for(server_base, ui_base)
     }
 
     /// つなぐ相手の名前付きパイプと、相手の実行ファイルの名前 (試験では偽のサーバーを立てるので、試験の実行ファイルの名前にする)
@@ -1139,6 +1252,28 @@ mod integration_tests {
 
     /// 2026-10-29: Activate でつなげなかったら、裏で 1 本ずつつなぎ直す。間は 2 秒・4 秒・8 秒・10 秒・10 秒… (終わった時刻から)。つながったら扱いを戻す
     #[test]
+    fn an_elevated_host_never_connects_and_keeps_typing_offline() {
+        // 2026-12-10: 試さない印を立てたら、つながっていない扱いのまま (キーは IME 本体だけでひらがなに)、つなぎ直しを始めない
+        let state = super::Reconnect::new();
+        state.refuse();
+        assert!(state.disconnected());
+        for now in [0, 2_000, 10_000, 1_000_000] {
+            assert!(!state.begin(now));
+        }
+        state.failed_at_activation(10_000);
+        assert!(!state.begin(1_000_000));
+        // 管理者として動くアプリの中では、つなぐ道のどこから呼ばれてもすぐ断る (パイプを開かない)
+        super::ELEVATED_FOR_TESTS.with(|c| c.set(Some(true)));
+        let started = std::time::Instant::now();
+        assert!(!super::host_may_connect());
+        assert!(super::IPCService::new().is_err());
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+        super::ELEVATED_FOR_TESTS.with(|c| c.set(Some(false)));
+        assert!(super::host_may_connect());
+        super::ELEVATED_FOR_TESTS.with(|c| c.set(None));
+    }
+
+    #[test]
     fn reconnects_in_the_background_with_growing_waits() {
         let state = super::Reconnect::new();
         // つながっていれば試さない
@@ -1462,6 +1597,216 @@ mod integration_tests {
         assert!(reached, "the candidate window was never reached after it came up");
     }
 
+    /// 偽の変換サーバーだけを、別の実行環境で立てる (落とすときは実行環境ごと止める)
+    fn serve_server_alone(base: &str, delays: &[(&'static str, u64)]) -> tokio::runtime::Runtime {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        super::test_services::Fake::new(delays).serve_server(&runtime, base);
+        runtime
+    }
+
+    /// 起動し直した変換サーバーに、同じ通信路のまま届くまで (最大 6 秒) 送る。届いたら true
+    fn comes_back(ipc: &mut IPCService) -> bool {
+        let started = std::time::Instant::now();
+        while started.elapsed() < Duration::from_secs(6) {
+            if ipc.set_context(String::new(), String::new()).is_ok() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
+    }
+
+    /// 2026-11-27 (ひらがなに落ちたまま戻らない件の確かめ): つながったあとで変換サーバーが落ちて起動し直しても、同じ通信路のまま次の問い合わせで戻る
+    /// (tonic の通信路がつなぎ直す。落ちているあいだは Unavailable がすぐ返る)
+    #[test]
+    fn the_same_connection_comes_back_after_the_server_restarts() {
+        let exe = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+        let base = format!("haniword_fake_restart_{}", std::process::id());
+        let ui_base = format!("{base}_ui");
+        let server = serve_server_alone(&base, &[]);
+        let ui = tokio::runtime::Runtime::new().unwrap();
+        super::test_services::Fake::new(&[]).serve_ui(&ui, &ui_base);
+        let health: &'static Health = Box::leak(Box::new(Health::new()));
+        let mut ipc = super::test_services::connect_when_ready(&base, &exe, &ui_base, health);
+        assert!(ipc.set_context(String::new(), String::new()).is_ok());
+        server.shutdown_timeout(Duration::from_millis(500));
+        let started = std::time::Instant::now();
+        let down = ipc.set_context(String::new(), String::new());
+        assert!(down.is_err() && started.elapsed() < Duration::from_millis(1500), "{:?}", started.elapsed());
+        let _server = serve_server_alone(&base, &[]);
+        assert!(comes_back(&mut ipc), "the old connection never reached the restarted server");
+    }
+
+    /// 2026-11-27: 問い合わせの途中で変換サーバーが落ちても、起動し直せば同じ通信路で戻る
+    #[test]
+    fn the_same_connection_comes_back_after_the_server_dies_during_a_call() {
+        let exe = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+        let base = format!("haniword_fake_midcall_{}", std::process::id());
+        let ui_base = format!("{base}_ui");
+        let server = serve_server_alone(&base, &[("convert", 1500)]);
+        let health: &'static Health = Box::leak(Box::new(Health::new()));
+        let mut ipc = super::test_services::connect_when_ready(&base, &exe, &ui_base, health);
+        let killer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            server.shutdown_timeout(Duration::from_millis(500));
+        });
+        let failed = ipc.convert("あいう".into(), String::new());
+        assert!(failed.is_err());
+        killer.join().unwrap();
+        let _server = serve_server_alone(&base, &[]);
+        assert!(comes_back(&mut ipc), "the old connection never reached the restarted server");
+    }
+
+    /// 2026-11-27: 変換サーバーが返事をしないまま固まり (重い PC)、そのあと起動し直されても、控える間 (3 秒) のあとに同じ通信路で戻る
+    #[test]
+    fn the_same_connection_comes_back_after_a_hung_server_is_restarted() {
+        let exe = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+        let base = format!("haniword_fake_hung_{}", std::process::id());
+        let ui_base = format!("{base}_ui");
+        let server = serve_server_alone(&base, &[("set_context", 60_000)]);
+        let health: &'static Health = Box::leak(Box::new(Health::new()));
+        let mut ipc = super::test_services::connect_when_ready(&base, &exe, &ui_base, health);
+        assert!(ipc.set_context(String::new(), String::new()).unwrap_err().is::<Unresponsive>());
+        assert!(health.server.open());
+        server.shutdown_timeout(Duration::from_millis(500));
+        let _server = serve_server_alone(&base, &[]);
+        std::thread::sleep(Duration::from_millis(3100));
+        assert!(comes_back(&mut ipc), "the old connection never reached the restarted server");
+    }
+
+    /// 2026-11-27 (ひらがなに落ちたまま戻らない件): 返事をしなかった変換サーバーが答えるようになったら、控える間 (ここでは 30 秒) が明けるのを待たずに、
+    /// 裏の確かめ (1 秒ごと) が控えを解く。確かめるスレッドは 1 本だけ
+    #[test]
+    fn a_background_check_ends_the_cooling_as_soon_as_the_server_answers() {
+        let (_fake, mut ipc, health) = fake_services("recover", &[("set_context", 3500)]);
+        health.server.streak.store(4, Ordering::Relaxed);
+        let started = std::time::Instant::now();
+        assert!(ipc.set_context(String::new(), String::new()).unwrap_err().is::<Unresponsive>());
+        assert!(health.server.open());
+        assert!(recover_in_background(ipc.clone(), health));
+        assert!(!recover_in_background(ipc.clone(), health), "a second checker started");
+        while health.server.open() && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!health.server.open() && started.elapsed() < Duration::from_millis(6500), "{:?}", started.elapsed());
+        // 控えが解けたら、キーの問い合わせがそのまま届く (この偽の変換サーバーは set_context だけを遅らせている)
+        assert!(ipc.clear_text().is_ok());
+        let ended = std::time::Instant::now();
+        while health.recovering.load(Ordering::Acquire) && ended.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!health.recovering.load(Ordering::Acquire));
+    }
+
+    /// 2026-11-27: 黙ったままの変換サーバーには、裏の確かめが控えを延ばす (控える間 3 秒が明けても、キーが自分で問い合わせて止まらない)。
+    /// 控えていなければ確かめない
+    #[test]
+    fn a_background_check_keeps_cooling_while_the_server_stays_silent() {
+        let (_fake, mut ipc, health) = fake_services("silent", &[("set_context", 60_000), ("convert", 60_000)]);
+        assert!(!recover_in_background(ipc.clone(), health), "checked without cooling");
+        assert!(ipc.set_context(String::new(), String::new()).unwrap_err().is::<Unresponsive>());
+        let cooled_until = health.server.until_ms.load(Ordering::Relaxed);
+        assert!(recover_in_background(ipc.clone(), health));
+        std::thread::sleep(Duration::from_millis(4500));
+        assert!(health.server.open(), "the cooling ran out while the server was silent");
+        assert!(health.server.until_ms.load(Ordering::Relaxed) > cooled_until);
+    }
+
+    /// 2026-11-27 (ひらがなに落ちたまま戻らない件の確かめ): 隔離した本物の変換サーバーで、つながったあとに 落とす→起動し直す・10 秒固める→戻す をして、同じ通信路のまま戻るまでの時間を測る
+    /// (AZK_RESTART_FIXTURE (APPDATA を置いた所) と AZK_RESTART_STAGE (security-probe 版の変換サーバーの置き場。PATH に llama_cpu・置き場・Swift の
+    /// 実行時の置き場を入れて流す) を指定したときだけ。本番のパイプは使わない)
+    #[test]
+    fn isolated_restart_and_stall() {
+        let (Ok(root), Ok(stage)) = (std::env::var("AZK_RESTART_FIXTURE"), std::env::var("AZK_RESTART_STAGE")) else { return };
+        let (root, stage) = (std::path::PathBuf::from(root), std::path::PathBuf::from(stage));
+        assert_eq!(std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap()).canonicalize().unwrap(),
+            root.join("appdata").canonicalize().unwrap());
+        struct Child(std::process::Child);
+        impl Drop for Child {
+            fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); }
+        }
+        let base = format!("haniword_rpc_test_restart_{}", std::process::id());
+        let ui_base = format!("{base}_ui_absent");
+        let spawn = |n: u32| {
+            let child = Child(std::process::Command::new(stage.join("azookey-server.exe")).current_dir(&stage).env("AZK_TEST_PIPE", &base)
+                .stdout(std::fs::File::create(root.join(format!("server{n}.stdout.txt"))).unwrap())
+                .stderr(std::fs::File::create(root.join(format!("server{n}.stderr.txt"))).unwrap())
+                .spawn().unwrap());
+            let started = std::time::Instant::now();
+            while shared::winsec::open_client_pipe(&shared::winsec::pipe_name(&base), "azookey-server.exe").is_err() {
+                assert!(started.elapsed() < Duration::from_secs(120), "the server never became ready");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            eprintln!("restart probe: server {n} ready in {:?}", started.elapsed());
+            child
+        };
+        use shared::proto::edit_text_request::Op;
+        let key = |ipc: &mut IPCService| ipc.edit_text_raw(Op::Insert, "ka".into(), 0).map(|_| ()).and_then(|_| ipc.clear_text());
+        let kind = |e: &anyhow::Error| if e.is::<Unresponsive>() { "unresponsive".to_string() } else {
+            e.downcast_ref::<tonic::Status>().map_or_else(|| format!("other: {e:#}"), |s| format!("status {:?}", s.code())) };
+        // 1 キーずつ 200ms おきに送り、届くまでの時間と、届くまでの失敗の種類を数える
+        let until_ok = |ipc: &mut IPCService, label: &str, limit: Duration| {
+            let started = std::time::Instant::now();
+            let mut kinds: std::collections::BTreeMap<String, u32> = Default::default();
+            while started.elapsed() < limit {
+                match key(ipc) {
+                    Ok(()) => {
+                        eprintln!("restart probe: {label}: back after {:?} (failures {kinds:?})", started.elapsed());
+                        return Some(started.elapsed());
+                    }
+                    Err(e) => *kinds.entry(kind(&e)).or_default() += 1,
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            eprintln!("restart probe: {label}: NOT back within {limit:?} (failures {kinds:?})");
+            None
+        };
+        let suspend = |pid: u32, resume: bool| {
+            let f = if resume { "NtResumeProcess" } else { "NtSuspendProcess" };
+            let script = format!("$t = Add-Type -MemberDefinition '[DllImport(\"ntdll.dll\")] public static extern int {f}(IntPtr h);' -Name Nt -Namespace W -PassThru; \
+                $p = [System.Diagnostics.Process]::GetProcessById({pid}); [W.Nt]::{f}($p.Handle)");
+            let out = std::process::Command::new("powershell.exe").args(["-NoProfile", "-Command", &script]).output().unwrap();
+            assert!(out.status.success(), "{f} failed");
+        };
+
+        let mut server = spawn(1);
+        let mut ipc = IPCService::new_for(&base, &ui_base).unwrap();
+        assert!(key(&mut ipc).is_ok());
+        // 1. 落として起動し直す (launcher が起動し直すのと同じ)
+        let _ = server.0.kill();
+        let _ = server.0.wait();
+        let started = std::time::Instant::now();
+        let down = key(&mut ipc);
+        eprintln!("restart probe: while down: {} in {:?}", down.as_ref().err().map_or("ok".into(), kind), started.elapsed());
+        drop(server);
+        let server = spawn(2);
+        let restarted = until_ok(&mut ipc, "after restart (same connection)", Duration::from_secs(30));
+        // 2. 10 秒固める (重い PC で返事が来ない)。その間にキーを送り、上限で切った問い合わせを積む
+        let pid = server.0.id();
+        suspend(pid, false);
+        let stalled = std::time::Instant::now();
+        let mut kinds: std::collections::BTreeMap<String, u32> = Default::default();
+        while stalled.elapsed() < Duration::from_secs(10) {
+            // キーのたびに reconnect_if_needed が呼ぶのと同じに、控えていれば裏の確かめを始める
+            recover_in_background(ipc.clone(), &HEALTH);
+            let _budget = EventBudget::start_with(Duration::from_millis(150));
+            if let Err(e) = key(&mut ipc) { *kinds.entry(kind(&e)).or_default() += 1; }
+            drop(_budget);
+            if let Err(e) = key(&mut ipc) { *kinds.entry(kind(&e)).or_default() += 1; }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        eprintln!("restart probe: during the stall: {kinds:?}, breaker open {}", HEALTH.server.open());
+        suspend(pid, true);
+        let resumed = until_ok(&mut ipc, "after the stall (same connection)", Duration::from_secs(45));
+        let mut fresh = IPCService::new_for(&base, &ui_base).unwrap();
+        HEALTH.server.succeeded();
+        let fresh_ok = key(&mut fresh).is_ok();
+        eprintln!("restart probe: a fresh connection after the stall answers: {fresh_ok}");
+        std::fs::write(root.join("restart_probe.json"), serde_json::to_vec_pretty(&serde_json::json!({
+            "restarted_ms": restarted.map(|d| d.as_millis() as u64), "resumed_ms": resumed.map(|d| d.as_millis() as u64),
+            "fresh_ok": fresh_ok, "stall_failures": kinds })).unwrap()).unwrap();
+    }
+
     #[test]
     fn isolated_client_server_ui_roundtrip() {
         let Ok(directory) = std::env::var("AZK_CLIENT_PAIR_FIXTURE") else { return };
@@ -1563,6 +1908,20 @@ impl IPCService {
     #[tracing::instrument]
     pub fn convert(&mut self, hiragana: String, context: String) -> anyhow::Result<Vec<(String, i32)>> {
         self.convert_with(hiragana, context, false, false)
+    }
+
+    /// 2026-11-27: 変換サーバーが limit 以内に答えるか (控えていても問い合わせる。辞書だけの あ の変換で、書きかけの状態・AI の印・速さの測りには触れない)
+    fn answers_within(&mut self, limit: Duration) -> bool {
+        let request = tonic::Request::new(shared::proto::ConvertRequest {
+            hiragana: "\u{3042}".into(),
+            context: String::new(),
+            fast: true,
+            dictionary_only: true,
+            plain: false,
+            refine: false,
+        });
+        let call = self.azookey_client.convert(request);
+        matches!(self.runtime.block_on(async { time::timeout(limit, call).await }), Ok(Ok(_)))
     }
 
     pub fn convert_with(

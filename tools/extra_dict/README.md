@@ -3,7 +3,8 @@
 `extra_dictionaries/core_*.tsv` を作る道具です。azooKey の辞書に無い活用形・成句・語を、低めの重みで足します。
 組み立て (LOUDS にする) と変換サーバーでの読み込みは `tools/domain/build_domain.py --always` (分野辞書と同じ形) です。
 
-- `core_forms`: azooKey の辞書に基本形だけある動詞・形容詞の活用形 (俟つ → 俟た・俟ち・俟っ…)。手本の語 (待つ・持つ…) の形にならって作り、Mozc の公開辞書に同じ読み・表記がある形だけ残す
+- `core_forms`: azooKey の辞書に基本形だけある動詞・形容詞の活用形 (俟つ → 俟た・俟ち・俟っ…)。手本の語 (待つ・持つ…) の形にならって作り、Mozc の公開辞書に同じ読み・表記がある形だけ残す。
+  逆の向きの、活用形はあるのに基本形が無い語 (割ら・割り・割っ・割ろ はあるが 割る が無い) の基本形と足りない形も、同じ手本の決まりで作って同じ表に入れる (missing_bases.py)
 - `core_words`: 文章 (写経の文の組) に出てくる語のうち、Mozc の公開辞書にあって azooKey の辞書に無く、今の変換で正しく出ないもの
 - `core_phrases`: JMdict の表現・慣用句のうち、azooKey の辞書に無く、今の変換で正しく出ないもの (動詞・形容詞で終わるものは活用形も)
 - `core_rare_kanji`: JMdict の常用外の字の表記のうち、azooKey の辞書に同じ読みで無いもの (嗾ける・揶揄う・縞々。2026-11-07、仕事 42)。同じ読み・同じ品詞の語のいちばん下に置く
@@ -29,9 +30,10 @@ python3 dump_azookey_dict.py <stage>/Dictionary/louds $WORK/azookey_dict.tsv
 python3 map_pos.py $WORK            # azooKey の品詞の番号 -> Mozc の品詞の名前 (azk_pos.tsv)
 python3 mozc_diff.py $WORK          # Mozc にあって azooKey に無い組 (mozc_missing.tsv)
 
-# 活用形
+# 活用形 (基本形だけある語の活用形 + 活用形だけある語の基本形)。left-id.def は $HANIWORD_BUILD/data_ext/ipadic/left-id.utf8.def (IPADIC の品詞の表)
 python3 missing_forms.py $WORK
-python3 make_core_forms.py $WORK/missing_forms.tsv ../../extra_dictionaries/core_forms.tsv
+python3 missing_bases.py $WORK ../../extra_dictionaries/core_forms.tsv   # 2 つ目は作らない形 (今の表。作り直すときは missing_forms.py の出力から作った表)
+python3 make_core_forms.py $WORK/missing_forms.tsv $WORK/missing_bases.tsv ../../extra_dictionaries/core_forms.tsv
 
 # 語 (一般の文と分野の文に出てくる語。分野の文の語は、分野辞書にある語を先に除く)
 $PY pick_used.py $WORK $WORK/words/used.tsv
@@ -48,6 +50,9 @@ py -3 -I conv_probe.py <stage> jm_cases.tsv jm_dict.jsonl APPDATA=<隔離した�
 $PY filter_phrases.py $WORK/jm_dict.jsonl $WORK/jm_full_cases.tsv
 py -3 -I conv_probe.py <stage> jm_full_cases.tsv jm_full.jsonl APPDATA=<隔離した設定>
 $PY make_core_phrases.py $WORK $WORK/jm_full.jsonl ../../extra_dictionaries/core_phrases.tsv
+# 成句・四字熟語の表 (idiom_words.txt。変換サーバーが Zenzai の確かめで成句を残すのに使う。一式の DLL の横に置く。core_phrases.tsv を作ったあとに。
+# JMdict の表現・慣用句・四字熟語 (yoji) と core_phrases.tsv の成句のうち、表記に漢字が 3 字以上のもの。azookey_dict.tsv は数を出すだけ)
+python3 -I make_idiom_words.py JMdict_e.gz ../../extra_dictionaries/core_phrases.tsv ../../extra_dictionaries/idiom_words.txt $WORK/azookey_dict.tsv
 ```
 
 `conv_probe.py` で確かめるときの変換サーバーは、分野辞書を全部入れ、追加辞書は入れないもの (今の配布の形) にします。
@@ -135,6 +140,7 @@ HaniWord の決まり (2026-11-23 に、続けられる形に改めた): JMdict_
 版を出さない間は作り直しません。どの表をどの版から作ったかは、`extra_dictionaries/LICENSE.txt` の「使った JMdict」の行にあります。
 
 新しい JMdict_e.gz を取ってきて、上の「成句」の手順 (jmdict_expressions.py から make_core_phrases.py まで) を流し直し、`core_phrases.tsv` を差し替えます。
+続けて make_idiom_words.py で成句・四字熟語の表 (`idiom_words.txt`) も同じ JMdict_e.gz から作り直します (表は JMdict の項目をそのまま写すので、core_phrases.tsv と同じ決まりで更新します)。
 `extra_dictionaries/LICENSE.txt` の「使った JMdict」の行 (ファイルの中の `<!-- JMdict created: ... -->` の日付と取った日) も書き直します。
 変換サーバーの版が変わったときも、今の変換で正しく出るものを除き直すために流し直します。
 
@@ -143,3 +149,30 @@ HaniWord の決まり (2026-11-23 に、続けられる形に改めた): JMdict_
 足した語の読みを含まない文は変換が変わらないので、読みを含む文だけを比べます (`affected.py`)。
 `run_always_eval.sh` は試しのステージ (環境変数 `STAGE`) の追加辞書を入れ替えて `tools/domain/convert.py` で変換し、`cmp.py` で基準と比べます。
 選んだ文で測ると効きが大きく出るので、語は記事を 2 つに分け、片方の記事で選んだ語をもう片方の文で測ります (`make_core_words.py` が `core_wordsa/b.tsv`・`cases_a/b.tsv` を書く)。
+
+## 活用形の手本の直し (2026-11-28)
+
+- 前の `missing_forms.py` は、手本の語の形を集めるときに、語幹が同じ別の語の形も手本の形として混ぜていた。一段の手本 見る には、見せ・見え・見れ・見つけ・見かけ
+  (見せる・見える・見れる・見つける・見かける の未然形・連用形) が混ざっていた。そのため一段の 678 語に、並べ替えれ・ズレ落ちれ のような形を未然形・連用形として足し (1,304 行)、
+  垣間みえる・着つけ のような別の語の形も足していた (41 行)。本当の未然形・連用形 (並べ替え・ズレ落ち。語尾が無い) は、語尾の無い形を手本に入れていなかったので作っていなかった。
+  辞書だけの変換で ならべかえた が 並べ替え多、ならべかえない が 並べ替え内 になっていた
+- 今の決まり: 品詞の番号ごとに、いちばん短い語尾の形は手本に残す (見る の仮定形 見れ、出す の未然形 出さ)。それより長い語尾の形は、別の語の語幹 (語幹 + 基本形の語尾 が同じ活用の型の
+  基本形として辞書にあるもの) で始まるときだけ外す (嬉しい の 嬉しくっ は残る)。語尾の無い形 (一段の未然形・連用形、形容詞のガル接続) も手本に入れる
+  - 品詞の番号ごとに 1 つだけ残す形にすると、同じ番号の 2 つ目の正しい形 (久しくっ など 159 行) が消える。別の語の基本形がある形を全部外す形にすると、
+    出さす・見れる があるので くり返さ・並べ替えれ (仮定形) が消える。どちらも採らなかった
+- 同じ読み・表記の項目が辞書に名詞としてだけあるときは、動詞・形容詞の形を作る (並べ替え は辞書に名詞としてだけあり、動詞の連用形が無かった)。名詞かどうかは left-id.def で見る。
+  ただしカタカナまじりの表記 (タレ流し・デッチ上げ・ヒビ割れ) には当てない (ふつうの書き方の別の形で、動詞の形を足すと辞書だけの変換で 垂れ流して が タレ流して になった)
+- `missing_forms.py` の品詞の名前は `azk_pos.tsv` のまま。left-id.def の名前にすると、azooKey の辞書が 下向く (カ行イ音便) を ついて行く と同じ促音便の基本形の番号 (695) に
+  入れているため、手本が ついて行く になって 下向い が消える
+
+## 送り仮名の本則と許容の組 (okurigana_honsoku.tsv、2026-12-04)
+
+辞書だけの変換 (打っている途中の仮表示・AI を切った設定) で、送り仮名を省いた形 (延・辺) が選ばれたとき、同じ読み・同じ品詞の本則の形 (延べ・辺り) にする表。
+変換サーバーの `okurigana.swift` が読む。組は送り仮名の付け方 (内閣告示) の通則 3 の例外と通則 4 から、`okurigana_honsoku.py` が作る:
+
+```
+python3 okurigana_honsoku.py $WORK/azookey_dict.tsv <常用漢字表の訓の表> ../../okurigana_honsoku.tsv
+```
+
+- 辞書の値は変えない。値で許容の形を本則の形の下に下げる形は、間に入るかな・別の語 (守 → まもり・縮 → チヂミ) や、許容の形を部品にした熟語 (手延式) まで動かしたので採らなかった
+- 主辞書を新しくしたら流し直す (本則の形のほうが値の低い組だけを書くので、組が替わることがある)

@@ -9,6 +9,9 @@ import KanaKanjiConverterModule
 ///   (B) 難読語の一覧 (homophone_words.tsv) のまれな側の語 (狂疾。同じ読みに勝つ語がある)
 ///   (C) 字の全体が本体の辞書の 1 語でなく、最後の 1 字が漢字で読みの終わりが助詞の読み、残り (2 字以上) が本体の辞書の 1 語 (規則賀・永田賀)
 ///   ただし、表記の書き分けの組 (hyouki_groups.tsv) にある字 (事・時・物 など) は (A)・(C) では危なくないとする。
+///   2026-11-27: (A) で書き分けの組の字を外すのは、覚えた語そのものが助詞・助動詞 (品詞の番号 147〜549) のときだけ。組の表には で|出 (動詞の連用形)・
+///   の|野・は|葉・ね|値・か|科 のような、助詞の読みと同じ読みの内容語の書き分けも載っていて、で|ぐち → 出|口 と 1 回確定しただけで覚えた 出 が格子に入り、
+///   文の途中に挿し込んだ助詞の で が 出 になっていた (ね → 値 も外れていなかった)。書き分けの好みは表記ゆれの学習 (hyouki.swift、読みと品詞の番号で当てる) が持つ
 ///   2026-11-22: (B) では字だけで決めず、難読語の行の勝つ語が同じ読みの同じ書き分けの組にあるとき (充分・十分) だけ外す (読み込むときに一覧から除く)。
 ///   字だけで決めていたので、書き分けの組に字が載る 痴呆 (勝つ語 地方 は別の語) などを外していた (11-22 の測りで悪 25〜27 が 9 語に集まった)
 /// 開発用のつまみ AZK_LEARN_GUARD=0 で前の形 (全部使う)
@@ -69,17 +72,22 @@ func learnGuardIsKanji(_ c: Character) -> Bool {
     c.unicodeScalars.count == 1 && c.unicodeScalars.allSatisfy { (0x4E00...0x9FFF).contains($0.value) || $0.value == 0x3005 }
 }
 
-/// 学習の要素が危ないか (真なら格子に入れない)。inDictionary は「読み (カタカナ)・字が本体の辞書に 1 語で載っているか」
-func isRiskyLearnedElement(word: String, ruby: String, rare: Set<String>?, hyouki: Set<String>?, inDictionary: (String, String) -> Bool) -> Bool {
+/// 学習の要素が危ないか (真なら格子に入れない)。inDictionary は「読み (カタカナ)・字が本体の辞書に 1 語で載っているか」。
+/// lcid は覚えた語の品詞の番号 (nil なら (A) の書き分けの除外を前の形 (品詞を見ない) でかける)
+func isRiskyLearnedElement(word: String, ruby: String, lcid: Int? = nil, rare: Set<String>?, hyouki: Set<String>?, inDictionary: (String, String) -> Bool) -> Bool {
     if word.isEmpty || ruby.isEmpty { return false }
     let hira = learnGuardHiragana(ruby)
     // (B) 難読語のまれな側。2026-11-21: 後ろに助詞のかなが付いた要素 (狂疾に。文節が「名詞＋助詞」になったため) も。
     // 2026-11-22: 書き分けの除外は、一覧を読むときに行ごと (勝つ語が同じ書き分けの組) にかけてあるので、ここでは字だけで外さない
     if let rare, rare.contains(hira + "\t" + word) { return true }
     if let rare, let split = learnGuardSplitParticles(text: word, reading: hira), rare.contains(split.reading + "\t" + split.text) { return true }
-    if let hyouki, hyouki.contains(word) { return false }
-    // (A) 助詞・助動詞の読みの 1 語 (が → 賀)
-    if learnGuardFunctionReadings.contains(ruby) && word != ruby && word != hira { return true }
+    let inHyouki = hyouki?.contains(word) ?? false
+    // (A) 助詞・助動詞の読みの 1 語 (が → 賀)。書き分けの組の字でも、覚えた語が助詞・助動詞でなければ危ない (で → 出 の動詞・ね → 値)
+    if learnGuardFunctionReadings.contains(ruby) && word != ruby && word != hira {
+        let functionWord = (lcid.map { (147...549).contains($0) } ?? true) || learnGuardHyoukiFunctionOnlyOff
+        return !(inHyouki && functionWord)
+    }
+    if inHyouki { return false }
     // (C) 規則賀 型
     let chars = Array(word)
     if chars.count >= 3, let last = chars.last, learnGuardIsKanji(last),
@@ -144,7 +152,7 @@ let learnGuardTables = LearnGuardTables()
         // 2026-11-22: 表を読み終えるまで (起動のあと 0.2〜0.5 秒) は、学習の場所の要素を格子に入れない。危ない要素を見分けられず、
         // 覚えた 1 語の 狂疾・規則賀 がそのまま勝っていた (落ちたあと・更新のあとの起動し直しの直後に打つと当たる)。学習が 0.5 秒効かないだけ
         guard rare != nil else { return true }
-        let risky = isRiskyLearnedElement(word: element.word, ruby: element.ruby, rare: rare, hyouki: hyouki, inDictionary: inDictionary)
+        let risky = isRiskyLearnedElement(word: element.word, ruby: element.ruby, lcid: element.lcid, rare: rare, hyouki: hyouki, inDictionary: inDictionary)
         // 2026-11-21: 格子に入れなかった語を覚えておき、候補の一覧で 2 番目に上げる (promotingDroppedLearned)
         if risky { dropped.note(ruby: element.ruby, word: element.word) }
         return risky
@@ -246,6 +254,9 @@ func learningUnits(readings: [String], texts: [String], rare: Set<String>? = lea
 
 /// 開発用のつまみ AZK_LEARN_GUARD=0 で、L1 も前の形
 let learnGuardEnabled: Bool = devEnvironment["AZK_LEARN_GUARD"] != "0"
+
+/// 開発用のつまみ AZK_LEARN_GUARD_HYOUKI_A=old で、(A) の書き分けの除外を前の形 (覚えた語の品詞を見ない) に (2026-11-27 の直しの前後を比べるため)
+let learnGuardHyoukiFunctionOnlyOff: Bool = devEnvironment["AZK_LEARN_GUARD_HYOUKI_A"] == "old"
 
 /// 2026-11-21 (学習の効きすぎ、L1 の続き): つないだ単位の字 (狂疾に陥る) が、読み全体の変換の候補 (mainResults) に無いとき、
 /// 文節ごとに変換の候補から同じ字の語を引いて並べ、1 つの候補として覚える。azooKey の学習の「全体」の要素が つないだ字 で残る

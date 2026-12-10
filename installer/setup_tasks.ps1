@@ -87,16 +87,34 @@ if (-not $ja) {
     $ja = $list | Where-Object { $_.LanguageTag -like "ja*" } | Select-Object -First 1
 }
 # 2026-10-20: HaniWord registers only the live-conversion profile
+$tipAdded = $false
 foreach ($tip in @("0411:{AB8A96CA-A49B-41F3-AECC-A2458BD4CD3D}{FBF851F6-E974-4D5C-937C-1B2988A9B1EC}")) {
-    if (-not ($ja.InputMethodTips -contains $tip)) { $ja.InputMethodTips.Add($tip) }
+    if (-not ($ja.InputMethodTips -contains $tip)) { $ja.InputMethodTips.Add($tip); $tipAdded = $true }
 }
-Set-WinUserLanguageList $list -Force -WarningAction SilentlyContinue
+# 2026-12-01: 言語の一覧は、日本語か HaniWord の入力方式を足したときだけ書き戻す (更新のたびに一覧全体を書き戻さない。
+# ほかの言語・入力方式 (Microsoft IME など) の並びと設定には触らない)
+if ($japaneseAdded -or $tipAdded) {
+    Set-WinUserLanguageList $list -Force -WarningAction SilentlyContinue
+}
 # 2026-11-08 (仕事 53): 日本語を新しく足したとき (もとから無かった人。英語版の Windows など) だけ、インストーラーが US 配列の案内を出す印を置く。
 # 印の置き場はインストーラーの一時フォルダの ja_added.txt だけ (ほかの名前・無いフォルダには書かない)
-if ($japaneseAdded -and $JapaneseAddedMarker) {
-    if ([IO.Path]::GetFileName($JapaneseAddedMarker) -eq "ja_added.txt" -and (Test-Path -LiteralPath ([IO.Path]::GetDirectoryName($JapaneseAddedMarker)) -PathType Container)) {
-        [IO.File]::WriteAllText($JapaneseAddedMarker, "1")
+# 2026-12-10 (点検): この台本は管理者で動き、一時フォルダは管理者でない同じ利用者も書ける。置き場のフォルダがリンク (reparse point) なら書かず、
+# 印は新しいファイルとしてだけ作る (同じ名前の物がもうあれば、リンクでもファイルでも書かない)
+function Write-JapaneseAddedMarker([string]$Path) {
+    if ([IO.Path]::GetFileName($Path) -ne "ja_added.txt") { return $false }
+    $folder = [IO.Path]::GetDirectoryName($Path)
+    if (-not (Test-Path -LiteralPath $folder -PathType Container)) { return $false }
+    if ((Get-Item -LiteralPath $folder -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
+    try {
+        $stream = [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    } catch {
+        return $false
     }
+    try { $stream.Write([byte[]](0x31), 0, 1) } finally { $stream.Dispose() }
+    return $true
+}
+if ($japaneseAdded -and $JapaneseAddedMarker) {
+    [void](Write-JapaneseAddedMarker $JapaneseAddedMarker)
 }
 Start-ScheduledTask -TaskName "HaniWord Startup"
 

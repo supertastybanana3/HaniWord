@@ -37,6 +37,10 @@ fn get_config(state: tauri::State<AppState>) -> AppConfig {
 fn update_config(state: tauri::State<AppState>, new_config: AppConfig) -> Result<(), String> {
     if !shared::winsec::private_data_allowed() { return Err("Settings require an unelevated desktop process".into()); }
     let mut config = state.settings.lock().unwrap();
+    // 2026-12-01: 開いたときに settings.json を開けなかった (I/O の失敗) なら、画面は既定値なので保存しない (利用者の設定を既定値で上書きしない)
+    if config.read_failed {
+        return Err("設定のファイルを開けなかったので、保存を止めています。設定アプリを閉じて、開き直してください".into());
+    }
     *config = new_config;
     // 2026-10-19 (security review #8): 書けなかったら画面に知らせる (落ちない)
     config.try_write().map_err(|error| format!("設定を保存できませんでした: {error}"))?;

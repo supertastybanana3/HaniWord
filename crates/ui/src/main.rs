@@ -312,6 +312,12 @@ async fn main() -> anyhow::Result<()> {
                 }
                 UserEvent::UpdateSize(width, height) => {
                     candidate_window.set_inner_size(LogicalSize::new(width, height));
+                    // 2026-11-27: 大きさが変わったら、最後に IME から届いた字の位置で置き直す。中身の大きさは位置を決めたあとで届くので、
+                    // 前は前の大きさで位置を決めたままだった (画面の下のほうで字の上に出したとき、伸びた分が打っている行を覆った)
+                    if let Some((top, left, bottom, right)) = last_ime_rect {
+                        let (x, y) = get_candidate_window_position(top, left, bottom, right, &candidate_window);
+                        candidate_window.set_outer_position(PhysicalPosition::new(x, y));
+                    }
                 }
                 UserEvent::WindowAction(action) => {
                     match action {

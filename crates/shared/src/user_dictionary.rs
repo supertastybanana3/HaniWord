@@ -28,10 +28,14 @@ pub struct Entry {
 }
 
 /// 読み込んだ結果。読めなかった行は理由つきで返す
+/// 2026-12-01: ファイルを開けなかった (I/O の失敗) ときは load_failed。設定アプリは足す・直す・消すを止めて読み直しを促す
+/// (空の一覧から保存すると、今の登録をその語だけで上書きしてしまうため)
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Parsed {
     pub entries: Vec<Entry>,
     pub errors: Vec<String>,
+    #[serde(default)]
+    pub load_failed: bool,
 }
 
 pub fn path() -> PathBuf {
@@ -154,13 +158,17 @@ pub fn to_tsv(entries: &[Entry]) -> String {
 
 /// 登録を読む (無ければ空)。読めない行は飛ばす
 pub fn load() -> Parsed {
-    match std::fs::read(path()) {
+    load_from(&path())
+}
+
+fn load_from(path: &std::path::Path) -> Parsed {
+    match std::fs::read(path) {
         Ok(bytes) => match decode(&bytes) {
             Ok(text) => parse_tsv(&text),
-            Err(error) => Parsed { entries: vec![], errors: vec![error] },
+            Err(error) => Parsed { entries: vec![], errors: vec![error], load_failed: false },
         },
         Err(error) if error.kind() == io::ErrorKind::NotFound => Parsed::default(),
-        Err(error) => Parsed { entries: vec![], errors: vec![error.to_string()] },
+        Err(error) => Parsed { entries: vec![], errors: vec![format!("単語登録のファイルを開けません: {error}")], load_failed: true },
     }
 }
 
@@ -173,9 +181,28 @@ pub fn save(entries: &[Entry]) -> Result<(), String> {
         check(e)?;
         if !seen.insert((e.reading.as_str(), e.word.as_str())) { return Err(format!("同じ読みと語が 2 つあります: {} {}", e.reading, e.word)); }
     }
-    let path = path();
+    save_to(&path(), entries)
+}
+
+fn save_to(path: &std::path::Path, entries: &[Entry]) -> Result<(), String> {
     if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
-    super::write_atomic(&path, to_tsv(entries).as_bytes()).map_err(|e| format!("単語登録を保存できませんでした: {e}"))
+    keep_current_if_unreadable(path)?;
+    super::write_atomic(path, to_tsv(entries).as_bytes()).map_err(|e| format!("単語登録を保存できませんでした: {e}"))
+}
+
+/// 2026-12-01: 保存の前に、今のファイルを文字にできないか、読めない行があれば、user_dictionary.tsv.broken-<日時> へ控える
+/// (前は読めなかった中身を控えずに上書きし、読めない行は黙って消えていた)。ファイルを開けない (I/O の失敗) ときは保存をやめる
+/// (開けない間に書くと、今の登録を消してしまう)。控えたらそのファイル名を返す
+fn keep_current_if_unreadable(path: &std::path::Path) -> Result<Option<String>, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("今の単語登録のファイルを開けないので、保存をやめました: {error}")),
+    };
+    if decode(&bytes).is_ok_and(|text| parse_tsv(&text).errors.is_empty()) {
+        return Ok(None);
+    }
+    super::keep_file_as_broken(path).map(Some).map_err(|e| format!("読めない単語登録を控えられないので、保存をやめました: {e}"))
 }
 
 /// 読み込んだ語を今の登録に足す (同じ読み・語は足さない)。足した数と、重なって足さなかった数
@@ -244,6 +271,59 @@ mod tests {
         assert_eq!(decode(&sjis).unwrap(), "そら\t空\t名詞");
         let _ = sjis;
         assert!(decode(&[0xFF, 0xFE, 0x41]).is_err(), "odd UTF-16");
+    }
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("haniword_user_dictionary_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn broken_copies(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path())
+            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(&format!("{FILE_NAME}.broken-"))).collect()
+    }
+
+    #[test]
+    fn saving_over_unreadable_content_keeps_a_copy_first() {
+        // 読めない行のあるファイル: 保存の前に控え、控えは元のバイトのまま
+        let dir = temp_dir("bad_line");
+        let path = dir.join(FILE_NAME);
+        let original = "そら\t空\t名詞\nただひとつ\n".as_bytes().to_vec();
+        std::fs::write(&path, &original).unwrap();
+        save_to(&path, &[entry("うみ", "海", "名詞")]).unwrap();
+        let kept = broken_copies(&dir);
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(std::fs::read(&kept[0]).unwrap(), original);
+        assert_eq!(load_from(&path).entries, vec![entry("うみ", "海", "名詞")]);
+        // 読めるファイルの上書きでは控えない
+        save_to(&path, &[entry("うみ", "海", "名詞"), entry("そら", "空", "名詞")]).unwrap();
+        assert_eq!(broken_copies(&dir).len(), 1);
+        // 文字にできないファイル (奇数の UTF-16) も控える
+        std::fs::write(&path, [0xFF, 0xFE, 0x41]).unwrap();
+        save_to(&path, &[entry("うみ", "海", "名詞")]).unwrap();
+        assert_eq!(broken_copies(&dir).len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn files_that_cannot_be_opened_stop_the_save_and_mark_the_load() {
+        // 開けない (ここでは同じ名前のフォルダ): 読み込みは load_failed、保存は書かずに止める
+        let dir = temp_dir("io");
+        let path = dir.join(FILE_NAME);
+        std::fs::create_dir_all(&path).unwrap();
+        let parsed = load_from(&path);
+        assert!(parsed.load_failed);
+        assert!(parsed.entries.is_empty());
+        assert!(save_to(&path, &[entry("うみ", "海", "名詞")]).is_err());
+        assert!(path.is_dir(), "the folder stays as it was");
+        // 無いファイルは空で、load_failed ではない。文字にできないファイルも load_failed ではない (保存の前に控えるので足してよい)
+        let missing = dir.join("missing.tsv");
+        assert_eq!(load_from(&missing), Parsed::default());
+        std::fs::write(dir.join("odd.tsv"), [0xFF, 0xFE, 0x41]).unwrap();
+        assert!(!load_from(&dir.join("odd.tsv")).load_failed);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

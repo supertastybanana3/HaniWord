@@ -7,7 +7,8 @@ HaniWord のプログラム (MIT License) とは別に、次の材料ごとの�
 ■ 活用形 (core_forms)・文章で使われている抜けの語 (core_words)
 - Mozc の公開辞書 (https://github.com/google/mozc の src/data/dictionary_oss/dictionary00.txt〜dictionary09.txt、
   commit f183d4d3a7ba139d7cb2252c05f608e9f8266aef) にある読みと表記を選びました。
-  core_forms は、azooKey の辞書に基本形だけある動詞・形容詞の活用形のうち、Mozc の公開辞書に同じ読み・表記があるものです。
+  core_forms は、azooKey の辞書に基本形だけある動詞・形容詞の活用形と、活用形だけあって基本形が無い動詞・形容詞の基本形 (と足りない活用形) のうち、
+  Mozc の公開辞書に同じ読み・表記があるものです。
   core_words は、変換の確かめに使う文 (日本語版ウィキペディアの記事などから作った文) に出てくる語のうち、Mozc の公開辞書にあって azooKey の辞書に無いものです
   (文そのものは入っていません)。
 
@@ -24,6 +25,13 @@ HaniWord のプログラム (MIT License) とは別に、次の材料ごとの�
   更新の決まり: HaniWord の版を出す前に、使った JMdict の作成日を確かめ、3 か月より古ければ、新しい JMdict から作り直してから出します
   (JMdict は開発者が配布のページから手で取ります)。
   作り直す手順は tools/extra_dict/README.md にあります。
+
+■ 成句・四字熟語の表 (idiom_words.txt、2026-11-27)
+- JMdict (上の成句と同じ。CC BY-SA 4.0、ライセンスと文書: https://www.edrdg.org/edrdg/licence.html) の表現 (exp)・慣用句 (id)・四字熟語 (yoji) の印が付いた項目の
+  表記と読みと、上の core_phrases.tsv の成句のうち、表記に漢字が 3 字以上のものを選びました (編集・加工)。変換サーバーが、AI の変換の確かめで
+  成句・四字熟語を残すのに使います。idiom_words.txt は CC BY-SA 4.0 で配布します。HaniWord の開発者は、JMdict から取った内容について著作権を主張しません。
+  使った JMdict: JMdict_e.gz (ファイルの中の作成日 2026-11-01、2026-11-01 に取得)。更新の決まりは上の成句と同じです。
+  作り方は tools/extra_dict/README.md (make_idiom_words.py) にあります。
 
 ■ 感動詞・つなぎの言葉 (core_interjections、2026-11-04)
 - JMdict (上の成句と同じ。CC BY-SA 4.0) の感動詞 (interjection の印が付いた項目) の、ひらがなだけの読みと、

@@ -15,7 +15,8 @@ import { invoke } from '@tauri-apps/api/core';
 // 2026-11-04: 単語登録 (%APPDATA%\HaniWord\user_dictionary.tsv)。変換サーバーは保存のたびに読み直す
 // 品詞・読みの長さは shared::user_dictionary と同じ
 type Entry = { reading: string; word: string; pos: string; memo: string };
-type Parsed = { entries: Entry[]; errors: string[] };
+// 2026-12-01: load_failed はファイルを開けなかったとき (このときは足す・直す・消すを止める。空の一覧から保存すると今の登録を消すため)
+type Parsed = { entries: Entry[]; errors: string[]; load_failed?: boolean };
 
 const PARTS_OF_SPEECH = ["名詞", "固有名詞", "人名", "地名", "短縮よみ"];
 const MAX_READING = 20;
@@ -61,6 +62,8 @@ const PosSelect = ({ value, onChange }: { value: string; onChange: (pos: string)
 export const UserDictionary = () => {
     const [entries, setEntries] = useState<Entry[]>([]);
     const [unreadable, setUnreadable] = useState<string[]>([]);
+    const [loadFailed, setLoadFailed] = useState(false);
+    const loadFailedRef = useRef(false);
     const [draft, setDraft] = useState<Entry>(EMPTY);
     const [draftProblem, setDraftProblem] = useState<string | null>(null);
     const [editing, setEditing] = useState<{ index: number; original: Entry; entry: Entry; problem: string | null } | null>(null);
@@ -71,19 +74,30 @@ export const UserDictionary = () => {
     const saved = useRef<Entry[]>([]);
     const queue = useRef<Promise<unknown>>(Promise.resolve());
 
-    useEffect(() => {
+    const reload = () => {
         invoke<Parsed>("user_dictionary_list")
             .then((parsed) => {
                 saved.current = parsed.entries;
+                loadFailedRef.current = parsed.load_failed === true;
+                setLoadFailed(loadFailedRef.current);
                 setEntries(parsed.entries);
                 setUnreadable(parsed.errors);
             })
-            .catch(() => toast("単語登録を読めませんでした"));
-    }, []);
+            .catch(() => {
+                loadFailedRef.current = true;
+                setLoadFailed(true);
+                toast("単語登録を読めませんでした");
+            });
+    };
+    useEffect(reload, []);
 
     // update は最新の登録から次の登録を作る (作れないときは理由の文字列)。保存できたときだけ画面を変える。結果は保存できたか・理由
     const persist = (update: (current: Entry[]) => Entry[] | string): Promise<true | string> => {
         const run = queue.current.then(async (): Promise<true | string> => {
+            if (loadFailedRef.current) {
+                toast("単語登録のファイルを開けなかったので、足す・直す・消すを止めています", { description: "「読み直す」を押してください" });
+                return "";
+            }
             const next = update(saved.current);
             if (typeof next === "string") return next;
             try {
@@ -214,7 +228,7 @@ export const UserDictionary = () => {
                     <PosSelect value={draft.pos} onChange={(pos) => setDraft({ ...draft, pos })} />
                     <Input className="w-32" placeholder="メモ" value={draft.memo}
                         onChange={(e) => setDraft({ ...draft, memo: e.target.value })} />
-                    <Button type="submit" size="sm">登録</Button>
+                    <Button type="submit" size="sm" disabled={loadFailed}>登録</Button>
                     {draftProblem && <p className="w-full text-xs text-destructive">{draftProblem}</p>}
                 </form>
             </section>
@@ -224,7 +238,7 @@ export const UserDictionary = () => {
                     <h2 className="text-sm font-bold text-foreground">登録した語</h2>
                     <span className="text-xs text-muted-foreground">{entries.length} 語</span>
                     <div className="flex-1" />
-                    <Button variant="ghost" size="sm" onClick={() => fileInput.current?.click()}>
+                    <Button variant="ghost" size="sm" disabled={loadFailed} onClick={() => fileInput.current?.click()}>
                         <FileUp />読み込む
                     </Button>
                     <Button variant="ghost" size="sm" disabled={entries.length === 0} onClick={exportFile}>
@@ -232,9 +246,17 @@ export const UserDictionary = () => {
                     </Button>
                     <input ref={fileInput} type="file" accept=".txt,.tsv,.csv" className="hidden" onChange={importFile} />
                 </div>
-                {unreadable.length > 0 && (
+                {loadFailed ? (
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-destructive">
+                        <span>
+                            単語登録のファイルを開けませんでした{unreadable.length > 0 ? `（${unreadable[0]}）` : ""}。登録を消さないように、足す・直す・消すを止めています
+                        </span>
+                        <Button variant="outline" size="sm" onClick={reload}>読み直す</Button>
+                    </div>
+                ) : unreadable.length > 0 && (
                     <p className="text-xs text-destructive">
-                        読めなかった行が {unreadable.length} 行あります（{unreadable.slice(0, 3).join("、")}）。ここで保存すると、その行は消えます
+                        読めなかった行が {unreadable.length} 行あります（{unreadable.slice(0, 3).join("、")}）。ここで保存すると、その行は登録から外れます
+                        （保存の前に、元のファイルを user_dictionary.tsv.broken-日時 として残します）
                     </p>
                 )}
                 {entries.length > 20 && (

@@ -111,7 +111,9 @@ impl TextServiceFactory {
     /// カーソルが入力の途中にあるとずれていた (写経の 914 文で、文脈が渡っていたのは平均 3 字ほど)。
     /// 仮の文書 (TS_SS_TRANSITORY。入力中の字は親の文書に無い) の欄は今までどおり
     /// 2026-10-31: fallback は直前に確定した字 (Composition.char_before)。前の字を読めない・空の欄では、これを左の文脈にする (context_to_send)
-    pub fn update_context(&self, preview: &str, fallback: Option<char>) -> Result<()> {
+    pub fn update_context(&self, preview: &str, fallback: Option<String>) -> Result<()> {
+        // 2026-11-28: 送った左右の文脈の控えは、送るたびに置き換える (送らないときは捨てる)
+        set_last_sent(None);
         // 2026-11-23 (Astra の点検 37): 覚えない欄 (IS_PRIVATE・パスワード・PIN) では前後の文を読まず、変換サーバーの左の文脈を空にする
         if crate::engine::direct_field::private_field() {
             if let Some(mut ipc_service) = IMEState::get()?.ipc_service.clone() {
@@ -231,7 +233,9 @@ impl TextServiceFactory {
                 return Ok(());
             };
 
-            ipc_service.set_context(preceding_text, right_context_to_send(&following_text))?;
+            let right = right_context_to_send(&following_text);
+            ipc_service.set_context(preceding_text.clone(), right.clone())?;
+            set_last_sent(Some((preceding_text, right)));
 
             Ok(())
         })();
@@ -248,12 +252,51 @@ impl TextServiceFactory {
 /// どちらも無ければ、読めたときは空 (文の頭)、読めないときは送らない (今までどおり)。
 /// 変換サーバーは左の文脈が空なら文の頭とみなし、頭の語が助詞の AI の候補を下げる (も|ビール → モビール)。
 /// 前の字を読めない欄で、確定した 私 のすぐ後ろに打った もびーる (私もビール) を文の頭と取り違えないように
-fn context_to_send(read: Option<String>, fallback: Option<char>) -> Option<String> {
+fn context_to_send(read: Option<String>, fallback: Option<String>) -> Option<String> {
     match (read, fallback) {
-        (Some(text), _) if !text.is_empty() => Some(text),
-        (_, Some(c)) => Some(c.to_string()),
-        (read, None) => read,
+        (Some(text), _) if !text.is_empty() => Some(left_context_lines(&text)),
+        (_, Some(text)) if !text.is_empty() => Some(text),
+        (read, _) => read,
     }
+}
+
+/// 2026-11-27: 左の文脈の改行。\r は消し、改行は文の切れ目に替えて前の行も残す (前の行が文の終わりの字で終わっていなければ 。 を足す)。空の行は詰める。
+/// 行の頭 (最後が改行) なら 。 で終わるので、変換サーバーは今までどおり文の頭とみなす (isSentenceHead)。
+/// 前は読んだ字をそのまま送り、zenz の前の整えが \n だけを消すので \r が残り、行の頭で打った文が崩れていた (強の予定・参加する)。
+/// 最後の改行より後ろだけを送る形より、前の行が手がかりになる文 (酸化) で良かった (自作の 42 文の AI ありの 1 番で 34・30、前の送り方は 28)
+fn left_context_lines(text: &str) -> String {
+    const SENTENCE_END: &str = "。！？.!?";
+    let mut out = String::new();
+    let mut after_break = false;
+    for (k, line) in text.split(['\r', '\n']).enumerate() {
+        if k > 0 {
+            after_break = true;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        if after_break && out.chars().last().is_some_and(|c| !SENTENCE_END.contains(c)) {
+            out.push('。');
+        }
+        out.push_str(line);
+        after_break = false;
+    }
+    if after_break && out.chars().last().is_some_and(|c| !SENTENCE_END.contains(c)) {
+        out.push('。');
+    }
+    out
+}
+
+/// 2026-11-28: 最後に変換サーバーへ送った左右の文脈 (確定の直後の短い入力で、左の文脈から直前の確定の最後の文節を除いて送り直すため。
+/// composition.rs の anchored_draft)。メモリだけ
+static LAST_SENT: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+
+fn set_last_sent(sent: Option<(String, String)>) {
+    *LAST_SENT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = sent;
+}
+
+pub fn last_sent_context() -> Option<(String, String)> {
+    LAST_SENT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
 }
 
 /// 2026-11-08 (仕事 45): カーソルの右の字を何字まで取るか (変換サーバーも 20 字・最初の改行までに切る)
@@ -272,7 +315,22 @@ fn right_context_to_send(read: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{context_to_send, right_context_to_send};
+    use super::{context_to_send, left_context_lines, right_context_to_send};
+
+    /// 2026-11-27: 左の文脈の改行は文の切れ目に替え、\r を残さない。前の行も残す
+    #[test]
+    fn left_context_line_breaks_become_sentence_breaks() {
+        assert_eq!(left_context_lines("前の文。\r\n"), "前の文。");
+        assert_eq!(left_context_lines("見出し\r\n"), "見出し。");
+        assert_eq!(left_context_lines("見出し\r\nそのため"), "見出し。そのため");
+        assert_eq!(left_context_lines("一行目\r\n\r\n三行目"), "一行目。三行目");
+        assert_eq!(left_context_lines("一行目\r二行目\n三行目"), "一行目。二行目。三行目");
+        assert_eq!(left_context_lines("\r\n先頭"), "先頭");
+        assert_eq!(left_context_lines("改行なし"), "改行なし");
+        assert_eq!(left_context_lines("驚いた！\r\nでも"), "驚いた！でも");
+        assert_eq!(left_context_lines("\r\n"), "");
+        assert_eq!(context_to_send(Some("前の文\r\n".into()), Some("私".into())).as_deref(), Some("前の文。"));
+    }
 
     #[test]
     fn right_context_stops_at_the_first_line_break() {
@@ -285,10 +343,13 @@ mod tests {
 
     #[test]
     fn unreadable_or_empty_text_falls_back_to_the_last_committed_char() {
-        assert_eq!(context_to_send(Some("前の文。".into()), Some('私')).as_deref(), Some("前の文。"));
-        assert_eq!(context_to_send(Some(String::new()), Some('私')).as_deref(), Some("私"));
-        assert_eq!(context_to_send(None, Some('私')).as_deref(), Some("私"));
+        assert_eq!(context_to_send(Some("前の文。".into()), Some("私".into())).as_deref(), Some("前の文。"));
+        assert_eq!(context_to_send(Some(String::new()), Some("私".into())).as_deref(), Some("私"));
+        assert_eq!(context_to_send(None, Some("私".into())).as_deref(), Some("私"));
         assert_eq!(context_to_send(Some(String::new()), None).as_deref(), Some(""));
         assert_eq!(context_to_send(None, None), None);
+        // 2026-11-28: 代わりは同じ欄で続けて確定した字の末尾 (1 字とは限らない)。空の代わりは無いのと同じ
+        assert_eq!(context_to_send(None, Some("資料を確認して".into())).as_deref(), Some("資料を確認して"));
+        assert_eq!(context_to_send(None, Some(String::new())), None);
     }
 }

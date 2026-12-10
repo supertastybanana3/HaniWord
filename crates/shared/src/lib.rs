@@ -18,7 +18,7 @@ pub const APP_DIR: &str = "HaniWord";
 
 /// 2026-10-29: この版の番号 (新しい版の知らせで、GitHub の最新のリリースと比べる。設定画面にも出す)。
 /// 版を上げるときは、ここと installer\compile.ps1 の -Version をそろえる (compile.ps1 が食い違いを止める)
-pub const APP_VERSION: &str = "0.1.1";
+pub const APP_VERSION: &str = "0.1.2";
 
 /// 2026-10-29: リリースを置く GitHub のリポジトリ (所有者/名前)。新しい版の知らせが問い合わせる先
 pub const RELEASE_REPOSITORY: &str = "supertastybanana3/HaniWord";
@@ -114,6 +114,15 @@ pub struct ZenzaiConfig {
 
 /// launcher が遅い CPU のために AI を切ったときの印 (ZenzaiConfig.auto_off)
 pub const AI_AUTO_OFF_SLOW_CPU: &str = "slow_cpu";
+
+/// 2026-11-29: ライブ変換で、短い入力 (読みが 6 字まで) を辞書の変換のまま見せるか。設定 (input.short_input_dictionary) がオンのときと、
+/// AI が AVX 無しの CPU の版 (llama_cpu) で動いているとき (launcher が書く ai_backend.json の llama)。
+/// 短い入力の AI の変換は、確定の直後の続き 1〜6 字で 1 打鍵の 90% 点が AVX 無しの版 1.5〜4.5 秒・AVX2 の版 0.2 秒・GPU の版 0.06 秒だった。
+/// AVX 無しの版では launcher が AI を初めは切るので、ここに来るのは利用者が自分で AI をオンにしたとき。前の形 (短い入力は辞書の変換、AI の変換は Space の一覧の 2 番目) にする。
+/// ai_backend.json を読めないとき (アプリの箱の中など) は設定だけで決める
+pub fn short_input_dictionary_effective(input: &InputConfig, backend: Option<&AiBackendStatus>) -> bool {
+    input.short_input_dictionary || backend.is_some_and(|status| status.llama == "llama_cpu")
+}
 
 /// 2026-11-19: launcher が変換サーバーを起動する前に毎回書く、実際に使う AI の版と、設定から下げたわけ (app_data_dir の下の ai_backend.json)。
 /// 設定画面 (「HaniWord について」) が読む。reasons: gpu_failed_before・no_avx2・avx2_failed_before・gpu_missing・avx2_missing・quick_exits (起きた順)
@@ -326,9 +335,12 @@ pub struct InputConfig {
     #[serde(default = "default_true")]
     pub live_keep_refined: bool,
     /// 2026-10-29: ライブ変換で、短い入力は辞書の変換だけを見せ (手が止まっても AI で変換し直さない)、AI の変換は Space の候補の一覧に混ぜる
-    /// (一番上は見えていたもののまま)。2026-10-30 から初期値はオン (live_keep_refined と同じ)
-    #[serde(default = "default_true")]
-    pub live_short_dictionary: bool,
+    /// (一番上は見えていたもののまま)。
+    /// 2026-11-28: 項目の名前を live_short_dictionary から short_input_dictionary に替え、初期値を切りにした (短い入力も AI で、左の文脈つきで変換する。
+    /// 確定の直後の続き 1〜6 字 1,137 行で、一番上の正しさ 84.5% → 95.0%)。前の版が書いた live_short_dictionary は読まない
+    /// (知らない項目として extra に残るので、書き戻しても消えず、前の版に戻したときは前の動きのまま)
+    #[serde(default)]
+    pub short_input_dictionary: bool,
     /// 2026-11-08 (仕事 45): 変換するとき、カーソルの右の字 (入力中の字の後ろ、最初の改行まで・20 字まで) も見る。
     /// 辞書だけの変換 (ライブ変換の表示など) で、組み合わせの数の表の外側の文脈に使う。オフなら IME 本体は右の字を取らずに空を送る。
     /// 初期値はオン (前の版の設定で項目が無ければオン、書いてある値はそのまま)。IME 本体と変換サーバーが読む
@@ -606,7 +618,7 @@ impl Default for InputConfig {
             punctuation_convert: false,
             typo_repair: false,
             live_keep_refined: true,
-            live_short_dictionary: true,
+            short_input_dictionary: false,
             right_context: true,
             english_phrase_spaces: true,
             ctrl_space_toggle: false,
@@ -637,6 +649,65 @@ impl Default for InputConfig {
 
 #[cfg(test)]
 mod config_tests {
+    /// 2026-11-27: 読めないファイルは、書き直す前に <名前>.broken-<日時> へ移す。読める・無いファイルはそのまま。同じ日時なら _2 から
+    #[test]
+    fn unreadable_files_are_kept_before_writing() {
+        let dir = std::env::temp_dir().join(format!("haniword_keep_unreadable_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let parses = |text: &str| serde_json::from_str::<super::AppConfig>(text).is_ok();
+        assert_eq!(super::keep_unreadable(&path, parses).unwrap(), None, "a missing file");
+        std::fs::write(&path, serde_json::to_string(&super::AppConfig::default()).unwrap()).unwrap();
+        assert_eq!(super::keep_unreadable(&path, parses).unwrap(), None, "a readable file");
+        assert!(path.is_file());
+        for broken in ["{\"zenzai\": {\"enable\": tr", ""] {
+            std::fs::write(&path, broken).unwrap();
+            let kept = super::keep_unreadable(&path, parses).unwrap().unwrap();
+            assert!(kept.starts_with("settings.json.broken-") && !path.exists(), "{kept}");
+            assert_eq!(std::fs::read_to_string(dir.join(&kept)).unwrap(), broken);
+        }
+        std::fs::write(&path, "x").unwrap();
+        assert_eq!(super::keep_as_broken(&path, "20261127-120000").unwrap(), "settings.json.broken-20261127-120000");
+        std::fs::write(&path, "y").unwrap();
+        assert_eq!(super::keep_as_broken(&path, "20261127-120000").unwrap(), "settings.json.broken-20261127-120000_2");
+        assert!(super::local_stamp().len() == 15 && super::local_stamp().as_bytes()[8] == b'-');
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2026-12-01: settings.json を開けなかった (I/O の失敗) ときは read_failed の既定値で、書かない (利用者の設定を既定値で上書きしない)。
+    /// 無い・中身が壊れている (JSON でない・UTF-8 でない) ときは、前と同じく既定値で、書ける (壊れたファイルは保存の前に控える)
+    #[test]
+    fn settings_that_cannot_be_opened_are_never_overwritten() {
+        let dir = std::env::temp_dir().join(format!("haniword_settings_read_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 開けない (ここでは同じ名前のフォルダ)
+        let folder = dir.join("settings.json");
+        std::fs::create_dir_all(&folder).unwrap();
+        let config = super::read_settings_from(&folder);
+        assert!(config.read_failed);
+        assert!(config.try_write().is_err(), "an unopened file is not overwritten");
+        assert!(config.publish_client_settings().is_err(), "nor published to the IME");
+        assert!(config.clone().read_failed, "clones keep the mark");
+        // 書くときも読むときも、印は settings.json に出ない
+        assert!(!serde_json::to_string(&config).unwrap().contains("read_failed"));
+        // 無い・壊れている・UTF-8 でないファイルは既定値で、印は付かない
+        for (name, bytes) in [("missing.json", None), ("broken.json", Some(b"{\"zenzai\": {\"enable\": tr".to_vec())), ("binary.json", Some(vec![0xFF, 0xFE, 0x00]))] {
+            let path = dir.join(name);
+            if let Some(bytes) = bytes { std::fs::write(&path, bytes).unwrap(); }
+            assert!(!super::read_settings_from(&path).read_failed, "{name}");
+        }
+        // 読めるファイルはそのまま読む
+        let path = dir.join("good.json");
+        let mut good = super::AppConfig::default();
+        good.notify_updates = false;
+        std::fs::write(&path, serde_json::to_string(&good).unwrap()).unwrap();
+        let read = super::read_settings_from(&path);
+        assert!(!read.read_failed && !read.notify_updates);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 2026-11-19: 遅い CPU の PC では、AI の入り切りが初めの値のままなら切り、速い版に戻ったら戻す。利用者が自分で替えていれば何もしない
     #[test]
     fn slow_cpu_turns_ai_off_only_when_untouched() {
@@ -911,14 +982,15 @@ mod config_tests {
         assert_eq!(back["greek_case"]["δ"], serde_json::Value::String("upper".into()));
     }
 
-    /// 書いてある値 (オフ・オン) はそのまま。句読点での変換・母音の直しは試験中で初期値オフのまま
+    /// 書いてある値 (オフ・オン) はそのまま。句読点での変換・母音の直しは試験中で初期値オフのまま。
+    /// 2026-11-28: 短い入力を辞書の変換のまま見せる項目 (short_input_dictionary) は初期値オフ
     #[test]
     fn live_options_default_on_and_keep_written_values() {
         let input = InputConfig::default();
-        assert!(input.live_keep_refined && input.live_short_dictionary);
+        assert!(input.live_keep_refined && !input.short_input_dictionary);
         assert!(!input.punctuation_convert && !input.typo_repair);
         let empty: InputConfig = serde_json::from_str("{}").unwrap();
-        assert!(empty.live_keep_refined && empty.live_short_dictionary);
+        assert!(empty.live_keep_refined && !empty.short_input_dictionary);
         // 2026-11-08 (仕事 45): カーソルの右の字も見る変換は初期値オン。書いてあるオフはそのまま、IME 本体へ渡す設定にも
         assert!(input.right_context && empty.right_context);
         // 2026-11-08 (仕事 12): 英語の句に空白を入れるのも初期値オン。書いてあるオフはそのまま、IME 本体へ渡す設定にも
@@ -947,17 +1019,52 @@ mod config_tests {
         let mut value = serde_json::to_value(AppConfig::default()).unwrap();
         let fields = value["input"].as_object_mut().unwrap();
         fields.remove("live_keep_refined");
-        fields.remove("live_short_dictionary");
+        fields.remove("short_input_dictionary");
         let legacy: AppConfig = serde_json::from_value(value.clone()).unwrap();
-        assert!(legacy.input.live_keep_refined && legacy.input.live_short_dictionary);
+        assert!(legacy.input.live_keep_refined && !legacy.input.short_input_dictionary);
         for (keep, short) in [(false, false), (false, true), (true, false), (true, true)] {
             value["input"]["live_keep_refined"] = serde_json::json!(keep);
-            value["input"]["live_short_dictionary"] = serde_json::json!(short);
+            value["input"]["short_input_dictionary"] = serde_json::json!(short);
             let written: AppConfig = serde_json::from_value(value.clone()).unwrap();
-            assert_eq!((written.input.live_keep_refined, written.input.live_short_dictionary), (keep, short));
+            assert_eq!((written.input.live_keep_refined, written.input.short_input_dictionary), (keep, short));
             // IME 本体へ渡す設定にもそのまま
             let public = serde_json::json!({"input": public_input(&written.input)});
-            assert_eq!((public["input"]["live_keep_refined"].as_bool(), public["input"]["live_short_dictionary"].as_bool()), (Some(keep), Some(short)));
+            assert_eq!((public["input"]["live_keep_refined"].as_bool(), public["input"]["short_input_dictionary"].as_bool()), (Some(keep), Some(short)));
+        }
+    }
+
+    /// 2026-11-29: 短い入力を辞書の変換のまま見せるのは、設定がオンのときと、AVX 無しの CPU の版 (llama_cpu) で動いているときだけ
+    #[test]
+    fn short_input_dictionary_follows_the_setting_and_the_cpu_only_version() {
+        let status = |llama: &str| super::AiBackendStatus { llama: llama.into(), setting: "vulkan".into(), ..Default::default() };
+        let off = InputConfig::default();
+        let on: InputConfig = serde_json::from_str(r#"{"short_input_dictionary": true}"#).unwrap();
+        assert!(!super::short_input_dictionary_effective(&off, None));
+        assert!(super::short_input_dictionary_effective(&on, None));
+        assert!(super::short_input_dictionary_effective(&off, Some(&status("llama_cpu"))));
+        for faster in ["llama_cpu_avx2", "llama_vulkan", "llama_cuda", ""] {
+            assert!(!super::short_input_dictionary_effective(&off, Some(&status(faster))), "{faster}");
+            assert!(super::short_input_dictionary_effective(&on, Some(&status(faster))), "{faster}");
+        }
+    }
+
+    /// 2026-11-28: 前の版 (0.1.0〜0.1.2) が書いた live_short_dictionary は読まない (短い入力も AI で変換する形にそろえる)。
+    /// 知らない項目として残すので、書き戻しても消えず (前の版に戻したときは前の動きのまま)、IME 本体へ渡す設定には出さない
+    #[test]
+    fn previous_short_dictionary_setting_is_kept_but_not_read() {
+        for previous in [true, false] {
+            let mut value = serde_json::to_value(AppConfig::default()).unwrap();
+            let fields = value["input"].as_object_mut().unwrap();
+            fields.remove("short_input_dictionary");
+            fields.insert("live_short_dictionary".into(), serde_json::json!(previous));
+            let config: AppConfig = serde_json::from_value(value).unwrap();
+            assert!(!config.input.short_input_dictionary);
+            let back = serde_json::to_value(&config).unwrap();
+            assert_eq!(back["input"]["live_short_dictionary"], serde_json::json!(previous));
+            assert_eq!(back["input"]["short_input_dictionary"], serde_json::json!(false));
+            let public = serde_json::to_value(public_input(&config.input)).unwrap();
+            assert!(public.get("live_short_dictionary").is_none());
+            assert_eq!(public["short_input_dictionary"], serde_json::json!(false));
         }
     }
 
@@ -1079,14 +1186,15 @@ mod config_tests {
         // 書き出す settings.json と IME 本体へ渡す設定で、ライブ変換の 2 つがオン・新しい版の知らせがオン
         std::fs::remove_file(&path).unwrap();
         let fresh = AppConfig::new();
-        assert!(fresh.input.live_keep_refined && fresh.input.live_short_dictionary && fresh.notify_updates);
+        assert!(fresh.input.live_keep_refined && !fresh.input.short_input_dictionary && fresh.notify_updates);
         let written: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(written["input"]["live_keep_refined"], true);
-        assert_eq!(written["input"]["live_short_dictionary"], true);
+        assert_eq!(written["input"]["short_input_dictionary"], false);
+        assert!(written["input"].get("live_short_dictionary").is_none());
         assert_eq!(written["notify_updates"], true);
         let client: serde_json::Value = serde_json::from_slice(&std::fs::read(client_settings_path()).unwrap()).unwrap();
         assert_eq!(client["input"]["live_keep_refined"], true);
-        assert_eq!(client["input"]["live_short_dictionary"], true);
+        assert_eq!(client["input"]["short_input_dictionary"], false);
     }
 }
 
@@ -1105,6 +1213,10 @@ pub struct AppConfig {
     /// このプログラムが知らない項目 (新しい版が足したもの)。書き戻すときに消さない
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+    /// 2026-12-01: settings.json を開けなかった (I/O の失敗。読み直しても開けなかった) ときの既定値。書かない (try_write が断る)。
+    /// 前は開けなかったときも既定値で動き、そのあと保存すると利用者の設定を既定値で上書きしていた。ファイルには書かない
+    #[serde(skip)]
+    pub read_failed: bool,
 }
 
 /// 2026-11-06 (仕事 37): 候補の窓の見た目。表示の窓は `sanitized` を通したものだけを使う (フォントの名前は CSS に入るので、字を限る)
@@ -1173,7 +1285,7 @@ impl Default for AppearanceConfig {
 }
 
 /// フォントの名前として CSS に入れてよいか (64 字まで。引用符・バックスラッシュ・区切りの記号・制御文字を含まない)
-fn safe_font_name(name: &str) -> bool {
+pub fn safe_font_name(name: &str) -> bool {
     name.chars().count() <= 64 && !name.trim().is_empty()
         && name.chars().all(|c| !c.is_control() && !"\"'\\;:{}<>()[],@/*`".contains(c))
 }
@@ -1214,6 +1326,7 @@ impl AppearanceConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         AppConfig {
+            read_failed: false,
             version: "0.1.0".to_string(),
             zenzai: ZenzaiConfig {
                 enable: true,
@@ -1268,6 +1381,71 @@ fn apply_install_choices(config: &mut AppConfig, root: &std::path::Path) -> bool
 }
 
 /// 同じフォルダの一時ファイルに書いてから置き換える (Windows の rename は既存のファイルを置き換える)
+/// 2026-11-27: この PC の今の日時 (yyyyMMdd-HHmmss。学習を消すときの控えの名前と同じ形)
+fn local_stamp() -> String {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!("{:04}{:02}{:02}-{:02}{:02}{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
+}
+
+/// 2026-11-27 (読めない設定・学習の表を、控えずに上書きしない): path があって中身を読めない (壊れた・途中で切れた・空・形が違う。readable が偽) なら、
+/// 書き直す前に <名前>.broken-<日時> (同じ名前があれば _2 から) へ移す。移したら Ok(Some(移した先のファイル名))、読める・無いなら Ok(None)。
+/// 読めない・移せないときは Err (呼ぶ側は書くのをやめる)。前は読めなかったファイルを初期値で黙って上書きし、元の中身が残らなかった
+pub fn keep_unreadable(path: &std::path::Path, readable: impl Fn(&str) -> bool) -> io::Result<Option<String>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if std::str::from_utf8(&bytes).is_ok_and(|text| readable(text)) {
+        return Ok(None);
+    }
+    keep_as_broken(path, &local_stamp()).map(Some)
+}
+
+/// 2026-12-01: path を <名前>.broken-<日時> へ移す (単語登録の保存の前の控え)。移した先のファイル名を返す
+pub fn keep_file_as_broken(path: &std::path::Path) -> io::Result<String> {
+    keep_as_broken(path, &local_stamp())
+}
+
+fn keep_as_broken(path: &std::path::Path, stamp: &str) -> io::Result<String> {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut target = path.with_file_name(format!("{name}.broken-{stamp}"));
+    let mut suffix = 2;
+    while target.exists() {
+        target = path.with_file_name(format!("{name}.broken-{stamp}_{suffix}"));
+        suffix += 1;
+    }
+    std::fs::rename(path, &target)?;
+    Ok(target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+}
+
+/// 2026-12-01: settings.json の読み込み。無ければ既定値、中身が壊れている (JSON として読めない・UTF-8 でない) なら既定値
+/// (ファイルはそのまま残し、保存するときに try_write が .broken-<日時> へ控える)。開けない (I/O の失敗) ときは少しおいて 3 回まで読み直し、
+/// それでも開けなければ read_failed の既定値 (書かない)
+fn read_settings_from(path: &std::path::Path) -> AppConfig {
+    for attempt in 0..3 {
+        match std::fs::read_to_string(path) {
+            Ok(text) => return match serde_json::from_str(&text) {
+                Ok(config) => config,
+                Err(error) => {
+                    eprintln!("Cannot read settings ({}): {error}", path.display());
+                    AppConfig::default()
+                }
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return AppConfig::default(),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                eprintln!("Cannot read settings ({}): {error}", path.display());
+                return AppConfig::default();
+            }
+            Err(error) => {
+                eprintln!("Cannot open settings ({}, try {}): {error}", path.display(), attempt + 1);
+                if attempt < 2 { std::thread::sleep(std::time::Duration::from_millis(100)); }
+            }
+        }
+    }
+    AppConfig { read_failed: true, ..AppConfig::default() }
+}
+
 fn write_atomic(path: &std::path::Path, contents: &[u8]) -> io::Result<()> {
     let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
     std::fs::write(&temporary, contents)?;
@@ -1292,8 +1470,15 @@ impl AppConfig {
     }
 
     pub fn try_write(&self) -> io::Result<()> {
+        if self.read_failed {
+            return Err(io::Error::other("settings.json could not be opened when it was read; not overwriting it (restart to read it again)"));
+        }
         if !winsec::private_data_allowed() { return Ok(()); }
         let config_path = get_config_root().join(SETTINGS_FILENAME);
+        // 2026-11-27: 読めなかった settings.json (壊れた・形が違う) は、上書きする前に settings.json.broken-<日時> へ移す (読み込みは初期値で動いていた)
+        if let Some(kept) = keep_unreadable(&config_path, |text| serde_json::from_str::<AppConfig>(text).is_ok())? {
+            eprintln!("settings could not be read (unreadable); kept the file as {kept} before saving");
+        }
         write_atomic(&config_path, serde_json::to_string_pretty(self)?.as_bytes())?;
         if let Err(error) = self.publish_client_settings() { eprintln!("Cannot publish client preferences: {error}"); }
         Ok(())
@@ -1301,6 +1486,8 @@ impl AppConfig {
 
     pub fn publish_client_settings(&self) -> io::Result<()> {
         if !winsec::private_data_allowed() { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Private settings require an unelevated desktop token")); }
+        // 2026-12-01: settings.json を開けなかったときの既定値で、IME 本体へ渡す設定の写しを上書きしない
+        if self.read_failed { return Err(io::Error::other("settings.json could not be opened; not publishing defaults")); }
         let path = client_settings_path();
         std::fs::create_dir_all(path.parent().unwrap())?;
         let contents = serde_json::to_vec_pretty(&serde_json::json!({"input": public_input(&self.input)}))?;
@@ -1309,29 +1496,14 @@ impl AppConfig {
 
     pub fn read() -> Self {
         if !winsec::private_data_allowed() { return Self::read_or_default(); }
-        let config_path = get_config_root().join(SETTINGS_FILENAME);
-        if !config_path.exists() {
-            return AppConfig::default();
-        }
-        // 読めない・壊れた設定でも落ちずに既定値で動く (ファイルはそのまま残し、上書きは設定を保存したときだけ)
-        match std::fs::read_to_string(&config_path).map_err(|e| e.to_string())
-            .and_then(|text| serde_json::from_str(&text).map_err(|e| e.to_string())) {
-            Ok(config) => config,
-            Err(error) => {
-                eprintln!("Cannot read settings ({}): {error}", config_path.display());
-                AppConfig::default()
-            }
-        }
+        read_settings_from(&get_config_root().join(SETTINGS_FILENAME))
     }
 
     /// 失敗しても落ちずに既定値を返す読み込み (アプリの中で動く IME 本体から使う)
+    /// 2026-12-01: read と同じく、開けなかったときの既定値は書かない (read_failed)
     pub fn read_or_default() -> Self {
         if !winsec::private_data_allowed() { return read_client_settings(&client_settings_path()).unwrap_or_default(); }
-        let config_path = get_config_root().join(SETTINGS_FILENAME);
-        std::fs::read_to_string(config_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        read_settings_from(&get_config_root().join(SETTINGS_FILENAME))
     }
 
     pub fn new() -> Self {
@@ -1347,6 +1519,12 @@ impl AppConfig {
         // ただしインストール時に選んだ設定 (install_choices.json) があれば、取り込んで書き戻す
         let exists = get_config_root().join(SETTINGS_FILENAME).exists();
         let mut config = AppConfig::read();
+        // 2026-12-01: settings.json を開けなかったときは、インストール時に選んだ設定を取り込まず (install_choices.json は次の起動まで残す)、
+        // 書き戻しも IME 本体へ渡す設定の写しも作らない (既定値で利用者の設定を上書きしない)
+        if config.read_failed {
+            eprintln!("settings.json could not be opened; leaving it and install_choices.json as they are");
+            return config;
+        }
         let chosen = apply_install_choices(&mut config, &get_config_root());
         if !exists || chosen {
             config.write();

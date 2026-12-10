@@ -62,6 +62,26 @@ thread_local! {
     static TIP_OWNED: Cell<usize> = const { Cell::new(0) };
     // 2026-11-08 (同じ件): 編集のセッションの中にいるか (深さ)。アプリがその場でコンポジションを終えた知らせ (OnCompositionTerminated) を見分ける
     static IN_SESSION: Cell<u32> = const { Cell::new(0) };
+    // 2026-11-27 (予測の窓が字を隠す件): 候補の窓の位置を、アプリから受け取った字の矩形で決めた回数と、その矩形 (上, 下)
+    static PLACED: Cell<(u64, i32, i32)> = const { Cell::new((0, 0, 0)) };
+}
+
+/// 2026-11-27: 候補の窓の位置を決めた回数 (update_pos の前後で比べる)
+pub(crate) fn placed_count() -> u64 {
+    PLACED.with(|placed| placed.get().0)
+}
+
+/// 2026-11-27: 字の矩形 (上, 下) で候補の窓の位置を決めた
+fn note_placed(top: i32, bottom: i32) {
+    PLACED.with(|placed| placed.set((placed.get().0.wrapping_add(1), top, bottom)));
+}
+
+/// 2026-11-27: before のあとに、高さのある字の矩形で位置を決めたか (位置を返さない・高さ 0 の矩形を返すアプリ、あとで走る編集のセッションでは偽)
+pub(crate) fn placed_since(before: u64) -> bool {
+    PLACED.with(|placed| {
+        let (count, top, bottom) = placed.get();
+        count != before && bottom > top
+    })
 }
 
 /// 2026-11-08 (メモ帳で確定した文が消えた件): 未確定の範囲に書く (置き換える・消す) かの決まり。
@@ -951,6 +971,7 @@ impl TextServiceFactory {
                                 rect.bottom,
                                 rect.right,
                             )?;
+                            note_placed(rect.top, rect.bottom);
 
                             Ok(())
                         }
@@ -981,6 +1002,22 @@ impl TextServiceFactory {
 #[cfg(test)]
 mod guard_tests {
     use super::{in_edit_session, may_write_over, SessionDepth};
+
+    /// 2026-11-27 (予測の窓が字を隠す件): 予測の窓は、update_pos の中で高さのある字の矩形を受け取ったときだけ出す
+    #[test]
+    fn predictions_need_a_placed_rect() {
+        use super::{note_placed, placed_count, placed_since};
+        let before = placed_count();
+        assert!(!placed_since(before), "no position was received");
+        note_placed(100, 124);
+        assert!(placed_since(before));
+        let before = placed_count();
+        note_placed(0, 0);
+        assert!(!placed_since(before), "a rect without height");
+        let before = placed_count();
+        note_placed(300, 280);
+        assert!(!placed_since(before), "an upside-down rect");
+    }
 
     /// 2026-11-08 (メモ帳で確定した文が消えた件): 未確定の範囲に書く・消すかの決まり。
     /// 範囲が、自分が書いた字数 (打ち始めは利用者が選んでいた字数) より長ければ、書かない・消さない。読めないアプリは今のまま

@@ -1,9 +1,10 @@
 """missing_forms.tsv (活用形の材料) を、オフにできない追加辞書の形 (表記・読み・cid・mid・値・出典) にする (2026-10-22、M3.5 の A)
-使い方: python3 make_core_forms.py <作業の置き場>/missing_forms.tsv <リポジトリ>/extra_dictionaries/core_forms.tsv"""
+2026-11-28: 材料を複数受け取る (missing_forms.tsv と、基本形の無い語の missing_bases.tsv)
+使い方: python3 make_core_forms.py <作業の置き場>/missing_forms.tsv [<作業の置き場>/missing_bases.tsv] <リポジトリ>/extra_dictionaries/core_forms.tsv"""
 import sys
-src, out = sys.argv[1:3]
+srcs, out = sys.argv[1:-1], sys.argv[-1]
 rows = set()
-for l in open(src, encoding="utf-8"):
+for l in (l for src in srcs for l in open(src, encoding="utf-8")):
     if not l.strip() or l.startswith("#"):
         continue
     ruby, word, lc, rc, mid, v, base, model = l.rstrip("\n").split("\t")

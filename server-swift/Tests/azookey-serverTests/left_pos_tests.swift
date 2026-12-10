@@ -97,4 +97,37 @@ final class LeftPosTests: XCTestCase {
         // 文頭からの結果の最初の語の読みが違えば、左の語からの結果
         XCTAssertTrue(leftWordGate(leftFirst: (625, "カエル", -6), starterConnection: -9.0, bosFirst: { (619, "カ", -1) }))
     }
+
+    /// 2026-12-06: 左の文脈の終わりが英字なら、始点を名詞・一般 (1285) に (自作の文脈)
+    func testLatinLeftContextStartsFromCommonNoun() {
+        XCTAssertEqual(leftLatinRcid("Trevlin", enabled: true), 1285)
+        XCTAssertEqual(leftLatinRcid("きのうtrevlin", enabled: true), 1285)
+        XCTAssertNil(leftLatinRcid("Trevlin。", enabled: true))
+        XCTAssertNil(leftLatinRcid("きのうは", enabled: true))
+        XCTAssertNil(leftLatinRcid("８１", enabled: true))
+        XCTAssertNil(leftLatinRcid("Trevlin", enabled: false))
+        XCTAssertNil(leftLatinRcid("", enabled: true))
+    }
+
+    /// 2026-12-06: 左の文脈が文の区切りで終わっていなければ 1285 (自作の文脈)。ひらがな・、， は (B) が先に見るので、ここでは区切りだけを見る
+    func testNonBoundaryLeftContextStartsFromCommonNoun() {
+        XCTAssertEqual(leftNounRcid("駅", enabled: true), 1285)
+        XCTAssertEqual(leftNounRcid("スマホ", enabled: true), 1285)
+        XCTAssertEqual(leftNounRcid("「メモ」", enabled: true), 1285)
+        XCTAssertNil(leftNounRcid("駅。", enabled: true))
+        XCTAssertNil(leftNounRcid("本当？", enabled: true))
+        XCTAssertNil(leftNounRcid("報告\n", enabled: true))
+        // 2026-12-06: 開きかっこ・中黒・コロン・※ →・箇条書きの印・改行 (\r\n) のすぐ後ろも文頭から。閉じかっこのあとは 1285 のまま (上の 「メモ」)
+        for context in ["メモ「", "見出し『", "欄【", "欄・", "欄･", "欄：", "欄:", "欄※", "欄→", "●", "欄★", "欄〘", "欄«", "欄\r\n", "欄[", "欄“"] {
+            XCTAssertNil(leftNounRcid(context, enabled: true), context)
+        }
+        // 空白で終わるときは、その前の字が半角の英字・数字なら 1285 のまま、日本語・記号・空なら文頭から
+        XCTAssertEqual(leftNounRcid("Teams ", enabled: true), 1285)
+        XCTAssertEqual(leftNounRcid("x2 ", enabled: true), 1285)
+        for context in ["欄 ", "欄\u{3000}", "欄 \u{3000}", "メモ「 ", " "] {
+            XCTAssertNil(leftNounRcid(context, enabled: true), context)
+        }
+        XCTAssertNil(leftNounRcid("", enabled: true))
+        XCTAssertNil(leftNounRcid("駅", enabled: false))
+    }
 }

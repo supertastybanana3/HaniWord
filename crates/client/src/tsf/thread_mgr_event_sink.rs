@@ -31,6 +31,8 @@ impl ITfThreadMgrEventSink_Impl for TextServiceFactory_Impl {
         crate::debug_log::write(&format!("focus change: target={}", if focus.is_some() { "some" } else { "none" }));
         // 2026-11-08 (仕事 53 の案 1): 開け閉めの区画の替わりが、フォーカスの移りの直後かを見るため
         crate::engine::mode_keys::note_focus();
+        // 2026-11-28: 欄が替わったら、確定した字の控え (左の文脈の代わり) を捨てる (前の欄の字を次の欄の文脈に混ぜない)
+        crate::engine::composition::clear_committed_run();
         // 2026-10-28: IME が有効になったときにつなげていなければ、ここでもつなぎ直す (裏のスレッドで。2026-10-29)。
         // フォーカスの移りで待つ時間の合計も EVENT_BUDGET まで
         let _budget = crate::engine::ipc_service::EventBudget::start();

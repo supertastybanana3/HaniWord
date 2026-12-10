@@ -111,6 +111,7 @@ import EfficientNGram
     /// Zenzai の貪欲な直しが辞書どおりの変換 (跳梁跋扈) を崩したときに、文全体で比べ直すのに使う
     public func zenzSequenceScore(hiragana: String, output: String, leftSideContext: String, options: ConvertRequestOptions) -> Float? {
         guard options.zenzaiMode.enabled, let zenz = self.getModel(modelURL: options.zenzaiMode.weightURL) else { return nil }
+        let leftSideContext = zenzContextText(leftSideContext)
         let input = hiragana.toKatakana()
         let prompt = leftSideContext.isEmpty
             ? "\u{EE00}" + input + "\u{EE01}"
@@ -122,6 +123,7 @@ import EfficientNGram
     /// zenzSequenceScore は読みを条件にした表記の確率なので、読みどうしは比べられない
     public func zenzJointScore(hiragana: String, output: String, leftSideContext: String, options: ConvertRequestOptions) -> Float? {
         guard options.zenzaiMode.enabled, let zenz = self.getModel(modelURL: options.zenzaiMode.weightURL) else { return nil }
+        let leftSideContext = zenzContextText(leftSideContext)
         let head = leftSideContext.isEmpty ? "" : "\u{EE02}" + leftSideContext
         return zenz.sequenceLogProb(prompt: head, output: "\u{EE00}" + hiragana.toKatakana() + "\u{EE01}" + output)
     }
@@ -130,6 +132,7 @@ import EfficientNGram
     /// hiragana があれば、読みつきのプロンプト (zenzSequenceScore と同じ形) の出力の続きとして、nil なら読みを渡さず左の文脈の続きとして測る
     public func zenzRightContextScore(hiragana: String?, output: String, right: String, leftSideContext: String, options: ConvertRequestOptions) -> Float? {
         guard options.zenzaiMode.enabled, let zenz = self.getModel(modelURL: options.zenzaiMode.weightURL) else { return nil }
+        let leftSideContext = zenzContextText(leftSideContext)
         let head = leftSideContext.isEmpty ? "" : "\u{EE02}" + leftSideContext
         let prompt = hiragana.map { head + "\u{EE00}" + $0.toKatakana() + "\u{EE01}" } ?? head
         return zenz.continuationLogProb(prompt: prompt, prefix: output, continuation: right)
@@ -875,6 +878,11 @@ import EfficientNGram
 
         // DicdataStoreにRequestOptionを通知する
         self.sendToDicdataStore(.setRequestOptions(options))
+        // 2026-11-27 (azooKey-Windows): 成句・四字熟語を残す確かめが、本体の辞書を引く口 (ZenzIdiomKeep.swift)
+        if zenzIdiomKeepActive {
+            let store = self.converter.dicdataStore
+            zenzIdiomValueLookup = { ruby, prefix in store.bestMainDictionaryValue(ruby: ruby, wordPrefix: prefix) }
+        }
 
         guard let result = self.convertToLattice(inputData, N_best: options.N_best, zenzaiMode: options.zenzaiMode) else {
             return ConversionResult(mainResults: [], firstClauseResults: [])
@@ -891,6 +899,17 @@ import EfficientNGram
         let result = converter.kana2lattice_all_with_prefix_constraint(inputData, N_best: options.N_best, constraint: constraint)
         return result.result.getCandidateData().map { converter.processClauseCandidate($0) }
             .filter { $0.text == text && $0.correspondingCount == inputData.input.count }
+            .max { $0.value < $1.value }
+    }
+
+    /// azooKey-Windows (2026-12-04、文の終わりの句): 読み全体を 1 つの候補にした辞書だけの最良。dictionaryCandidate と同じく、格子・AI の持ち物を替えない
+    /// (変換の途中で短い読みを引いても、次の打ち足しで前の格子を使い回せるように)
+    public func dictionaryBestCandidate(_ inputData: ComposingText, options: ConvertRequestOptions) -> Candidate? {
+        guard !inputData.convertTarget.isEmpty else { return nil }
+        self.sendToDicdataStore(.setRequestOptions(options))
+        let result = converter.kana2lattice_all_with_prefix_constraint(inputData, N_best: options.N_best, constraint: Kana2Kanji.PrefixConstraint([]))
+        return result.result.getCandidateData().map { converter.processClauseCandidate($0) }
+            .filter { $0.correspondingCount == inputData.input.count }
             .max { $0.value < $1.value }
     }
 

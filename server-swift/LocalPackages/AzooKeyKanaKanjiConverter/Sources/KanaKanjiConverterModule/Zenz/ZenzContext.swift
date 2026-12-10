@@ -12,6 +12,41 @@ import EfficientNGram
 /// 2026-11-07 (仕事 38 文脈の切り方): zenz に渡す左の文脈の字数の上限 (元の azooKey は 40)。試験用のビルドでだけ AZK_ZENZ_LEFT_MAX で変えられる
 let zenzLeftContextMax: Int = azkDevEnvironment["AZK_ZENZ_LEFT_MAX"].flatMap { Int($0) }.map { max(0, $0) } ?? 40
 
+/// 2026-11-26 (azooKey-Windows): zenz に渡す左の文脈の、上付き・下付きの数字と記号 (⁰〜⁹⁺⁻⁼⁽⁾・₀〜₉₊₋₌₍₎) を ASCII に直す。
+/// zenz の語彙では、これらの多くが 2 つの切れ端になる (1 つなのは ⁰¹²³⁾ だけ)。左に化学式 (SO₄²⁻・Fe²⁺) があっても化学の手がかりとして読まれにくく、
+/// float の下見では、さんかした の 酸化 − 参加 の点差が、左の文脈「Fe2+は」で +2.26、「Fe²⁺は」で −1.73 だった。
+/// 直すのは zenz に渡す写しだけで、画面の字・確定する字・候補の側 (zenz に書かせる表記) は変えない。
+/// 試験用のビルド (-D AZK_DEV_KNOBS) では、AZK_ZENZ_CONTEXT_ASCII=0 で直さない形にできる (比べる用)
+let zenzContextASCIIEnabled: Bool = azkDevEnvironment["AZK_ZENZ_CONTEXT_ASCII"] != "0"
+
+private let zenzScriptToASCII: [UInt32: Unicode.Scalar] = {
+    var m: [UInt32: Unicode.Scalar] = [0x2070: "0", 0x00B9: "1", 0x00B2: "2", 0x00B3: "3"]
+    for d in 4...9 { m[0x2070 + UInt32(d)] = Unicode.Scalar(UInt8(0x30 + d)) }
+    for d in 0...9 { m[0x2080 + UInt32(d)] = Unicode.Scalar(UInt8(0x30 + d)) }
+    let signs: [Unicode.Scalar] = ["+", "-", "=", "(", ")"]
+    for (i, c) in signs.enumerated() {
+        m[0x207A + UInt32(i)] = c
+        m[0x208A + UInt32(i)] = c
+    }
+    return m
+}()
+
+/// 左の文脈を zenz に渡す形にする (上付き・下付きを ASCII に)。直す字が無ければ元のまま返す
+func zenzContextText(_ text: String) -> String {
+    guard zenzContextASCIIEnabled else { return text }
+    var changed = false
+    var out = String.UnicodeScalarView()
+    for s in text.unicodeScalars {
+        if let a = zenzScriptToASCII[s.value] {
+            out.append(a)
+            changed = true
+        } else {
+            out.append(s)
+        }
+    }
+    return changed ? String(out) : text
+}
+
 struct FixedSizeHeap<Element: Comparable> {
     private var size: Int
     private var heap: Heap<Element>
@@ -113,8 +148,20 @@ final class ZenzContext {
     static let contextTokens: UInt32 = azkDevEnvironment["AZK_ZENZ_NCTX"].flatMap { UInt32($0) }.flatMap { (64...4096).contains($0) ? $0 : nil } ?? 512
     static let batchTokens: UInt32 = azkDevEnvironment["AZK_ZENZ_NBATCH"].flatMap { UInt32($0) }.flatMap { (64...4096).contains($0) ? $0 : nil } ?? 512
 
+    /// 2026-12-02 (azooKey-Windows): llama のスレッドの数。論理 CPU の数 − 2 (1 以上) で、上は GPU に載せる版 (Vulkan・CUDA) が 8、
+    /// CPU だけで AI を回す版 (llama_cpu・llama_cpu_avx2) が 4。CPU の版で 8 個の論理 CPU に 6 本を当てると、AVX2 の PC で 1 文の変換サーバーの CPU 時間が
+    /// 4.6 秒、4 本にすると 3.2 秒 (−30%) で、Space から候補までの待ちの中央は 77 ms で同じだった (本数を増やしても、行列の計算がメモリの速さで頭打ちになり、
+    /// スレッドの待ち合わせの分だけ CPU を使う)。版は読み込んだ llama が GPU に載せられるか (llama_supports_gpu_offload) で見る (フラッシュアテンションと同じ)。
+    /// 開発用のビルドだけ AZK_ZENZ_THREADS (1〜64) で替えられる (使える CPU を絞った測りで、実際の 2・4 コアの PC と同じ数にそろえるため)
+    static func threadCount(processors: Int, gpuOffload: Bool, knob: String?) -> Int {
+        if let n = knob.flatMap({ Int($0) }), (1...64).contains(n) { return n }
+        return max(1, min(gpuOffload ? 8 : 4, processors - 2))
+    }
+    static let threadCount: Int = threadCount(processors: ProcessInfo.processInfo.processorCount, gpuOffload: supportsGPUOffload,
+                                              knob: azkDevEnvironment["AZK_ZENZ_THREADS"])
+
     private static var ctx_params: llama_context_params {
-        let n_threads = max(1, min(8, ProcessInfo.processInfo.processorCount - 2))
+        let n_threads = Self.threadCount
         debug("Using \(n_threads) threads")
         var ctx_params = llama_context_default_params()
         ctx_params.n_ctx = Self.contextTokens
@@ -124,8 +171,37 @@ final class ZenzContext {
         // 融合採点で複数の候補を 1 回の decode でまとめて採点するため、系列を複数持てるようにする (KV は共有)。azooKey-Windows
         ctx_params.n_seq_max = UInt32(Self.maxFusionSequences + 1)
         ctx_params.kv_unified = true
+        switch flashAttention(gpuOffload: supportsGPUOffload, knob: azkDevEnvironment["AZK_ZENZ_FLASH_ATTN"]) {
+        case .auto: ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO
+        case .disabled: ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED
+        case .enabled: ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED
+        }
+        // 開発用のビルドだけ: AZK_ZENZ_KV_UNIFIED=0 で KV を系列ごとに分ける (系列ごとの長さは n_ctx / 系列の数なので、AZK_ZENZ_NCTX で広げて使う。測るため)
+        if azkDevEnvironment["AZK_ZENZ_KV_UNIFIED"] == "0" { ctx_params.kv_unified = false }
         return ctx_params
     }
+
+    /// 2026-11-28 (azooKey-Windows): GPU に載せる版 (Vulkan) ではフラッシュアテンションを切る。採点で前の採点と共通の KV の頭を使い回すと
+    /// (KV のセルが位置の順に並ばず、間が空く)、Vulkan のフラッシュアテンションは点を大きく誤った (短いプロンプトで、同じ「あ」の点が作り直すと −0.19、
+    /// 使い回すと −3.57)。切ると、そのずれは 0.003 以下になる (確かめの文 1,000 の当たり・1 キーの時間は同じ。計算の場所は 1 文脈で GPU +12MiB・ホスト +3.5MiB)。
+    /// CPU の版は今のまま (llama の auto)。開発用のビルドだけ AZK_ZENZ_FLASH_ATTN=0 で切る・1 で入れる (測るため)
+    enum FlashAttention { case auto, disabled, enabled }
+
+    static func flashAttention(gpuOffload: Bool, knob: String?) -> FlashAttention {
+        switch knob {
+        case "0": return .disabled
+        case "1": return .enabled
+        default: return gpuOffload ? .disabled : .auto
+        }
+    }
+
+    /// 2026-11-28 (azooKey-Windows): KV の頭を使い回すのは、前の入力と共通の頭が minReusablePrefix トークン以上のときだけ。それより短い
+    /// (BOS と始めの印だけが同じ) ときは KV を空にして作り直す。頭の KV は、計算したときのバッチの長さで小数の誤差が違い、短いバッチ (リセットの「あ」の
+    /// 6 トークン) で作った頭を長いプロンプトで使い回すと、作り直したときと採点が 0.1 ほどずれた。起動の順番しだいで 1 文目にこの使い回しが起き、
+    /// 僅差の答えが流しごとに変わった (確かめの文 1,000 のうち 5〜6 文)。短い頭は作り直してもほとんど遅くならない。打っている途中で読みが伸びるときは
+    /// 共通の頭が長いので、今までどおり使い回す
+    static let minReusablePrefix = 8
+    static func reusablePrefix(_ common: Int) -> Int { common < minReusablePrefix ? 0 : common }
 
     static func createContext(path: String) throws -> ZenzContext {
         llama_backend_init()
@@ -206,11 +282,12 @@ final class ZenzContext {
         // manage kv_cache
         // 前回と共通する先頭部分は KV キャッシュを再利用し、そこから先だけを計算する。
         // logits を付ける位置 (logits_start_index 以降) は必ず計算し直すので、logits の並びは従来と同じ。
-        var from = min(self.prevInput.commonPrefix(with: tokens).count, logits_start_index)
+        // 共通する頭が短いときは使い回さず、KV を空にして作り直す (Self.reusablePrefix)
+        var from = Self.reusablePrefix(min(self.prevInput.commonPrefix(with: tokens).count, logits_start_index))
         guard ZenzBatchLimits.allocation(tokenCount: tokens.count, from: from,
             contextCapacity: contextCapacity, decodeCapacity: decodeCapacity) != nil else { return nil }
         let memory = llama_get_memory(context)
-        if !llama_memory_seq_rm(memory, 0, llama_pos(from), -1) {
+        if from == 0 || !llama_memory_seq_rm(memory, 0, llama_pos(from), -1) {
             llama_memory_clear(memory, true)
             from = 0
         }
@@ -453,13 +530,13 @@ final class ZenzContext {
         case .v1: ""
         case .v2(let mode):
             if let leftSideContext = mode.leftSideContext {
-                String(leftSideContext.suffix(zenzLeftContextMax))
+                zenzContextText(String(leftSideContext.suffix(zenzLeftContextMax)))
             } else {
                 ""
             }
         case .v3(let mode):
             if let leftSideContext = mode.leftSideContext {
-                String(leftSideContext.suffix(zenzLeftContextMax))
+                zenzContextText(String(leftSideContext.suffix(zenzLeftContextMax)))
             } else {
                 ""
             }
@@ -524,6 +601,11 @@ final class ZenzContext {
             return Array(repeating: ($0.metadata.contains(.isLearned), logf(getLearningPriority(data: $0))
                 * ($0.metadata.contains(.isFromUserDictionary) ? Self.newWordPriorityScale : Self.learnedPriorityScale)), count: self.tokenize(text: $0.word, add_bos: false).count)
         }
+
+        // 2026-11-27 (azooKey-Windows): 語の頭のトークンの表。成句・四字熟語を残すとき (ZenzIdiomKeep.swift) だけ作る
+        let wordStart: [(word: Int, first: Bool)] = zenzIdiomKeepActive
+            ? zenzWordStartTable(promptCount: prompt_tokens.count, wordTokenCounts: candidate.data.map { self.tokenize(text: $0.word, add_bos: false).count })
+            : []
 
         var score: Float = 0
 
@@ -612,7 +694,16 @@ final class ZenzContext {
                     let actual_logp: Float = logits[startIndex + Int(token_id)] - logsumexp
                     // 学習されたトークンであり、なおかつactual_expのある程度大きければ、学習されたトークンを優先する
                     let preferLearnedToken = is_learned_token[i].isLearned && actual_logp + is_learned_token[i].priority > maxItem.logprob
-                    if !preferLearnedToken {
+                    // 2026-11-27 (azooKey-Windows): 成句・四字熟語の語の頭か途中で、zenz の好む字に合う同じ読みの辞書の語が無ければ、下書きを残す (ZenzIdiomKeep.swift)
+                    var preferIdiom = false
+                    if !preferLearnedToken, i < wordStart.count, wordStart[i].word >= 0, wordStart[i].word < candidate.data.count {
+                        let w = wordStart[i].word
+                        var j = i
+                        while j > 0 && !(wordStart[j].first && wordStart[j].word == w) { j -= 1 }
+                        let prefixInWord = zenzPieceText(tokens[j..<i].flatMap { token_to_piece(token: $0) })
+                        preferIdiom = zenzIdiomKeep(word: candidate.data[w], prefixInWord: prefixInWord, piece: token_to_piece(token: maxItem.token))
+                    }
+                    if !preferLearnedToken && !preferIdiom {
                         // adding "\0"
                         let cchars = tokens[..<i].reduce(into: []) {
                             $0.append(contentsOf: token_to_piece(token: $1))
@@ -651,13 +742,13 @@ final class ZenzContext {
             if let profile = mode.profile, !profile.isEmpty {
                 conditions.append("プロフィール:\(profile.suffix(25))")
             }
-            leftSideContext = mode.leftSideContext.map { String($0.suffix(zenzLeftContextMax)) } ?? ""
+            leftSideContext = mode.leftSideContext.map { zenzContextText(String($0.suffix(zenzLeftContextMax))) } ?? ""
         case .v3(let mode):
             if let profile = mode.profile, !profile.isEmpty { conditions.append("\u{EE03}\(profile.suffix(25))") }
             if let topic = mode.topic, !topic.isEmpty { conditions.append("\u{EE04}\(topic.suffix(25))") }
             if let style = mode.style, !style.isEmpty { conditions.append("\u{EE05}\(style.suffix(25))") }
             if let preference = mode.preference, !preference.isEmpty { conditions.append("\u{EE06}\(preference.suffix(25))") }
-            leftSideContext = mode.leftSideContext.map { String($0.suffix(zenzLeftContextMax)) } ?? ""
+            leftSideContext = mode.leftSideContext.map { zenzContextText(String($0.suffix(zenzLeftContextMax))) } ?? ""
         }
         let inputTag = "\u{EE00}", outputTag = "\u{EE01}", contextTag = "\u{EE02}"
         let prompt: String = switch versionDependentConfig {
@@ -697,9 +788,11 @@ final class ZenzContext {
         let n_batch = Int(llama_n_batch(context))
         guard P <= n_ctx, P <= Int(Int32.max) else { return nil }
         let head = Array(prompt_tokens.prefix(P - 1))
-        // 系列 0 を head ちょうどにする (前回の入力と共通する部分は計算し直さない)
-        let common = min(self.prevInput.commonPrefix(with: head).count, P - 1)
-        if !llama_memory_seq_rm(memory, 0, llama_pos(common), -1) {
+        // 系列 0 を head ちょうどにする (前回の入力と共通する部分は計算し直さない。共通する頭が短いときは KV を空にして作り直す: Self.reusablePrefix)
+        let common = Self.reusablePrefix(min(self.prevInput.commonPrefix(with: head).count, P - 1))
+        if common == 0 {
+            llama_memory_clear(memory, true)
+        } else if !llama_memory_seq_rm(memory, 0, llama_pos(common), -1) {
             return nil
         }
         // 系列 1 以降のごみを掃除

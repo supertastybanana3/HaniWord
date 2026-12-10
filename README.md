@@ -33,6 +33,7 @@ AI (ニューラルかな漢字変換のモデル [zenz-v3.2-small](https://hugg
 - Windows 10 / 11 (64 ビット)
 - インストール中に、変換の AI モデル (約 74MB) を Hugging Face の作者の公開場所から取得し、SHA-256 で確かめます。インターネットにつないでおいてください
 - 署名がないので、最初に「Windows によって PC が保護されました」と出ることがあります。出た場合は、「詳細情報」を押すと出る「実行」で進めてください
+- インストールには管理者の権限が要ります。IME 本体と起動用の部品を Program Files に置き、Windows に入力方式として登録し、サインインのときに HaniWord を起動するタスクを置くためです。学習・設定・単語登録は、あなたのフォルダ `%APPDATA%\HaniWord` に置きます
 - 「おすすめの設定ですぐに使う」を選べば、設定のページを飛ばしてすぐに使えます。記号の全角・半角や外国語の入力を選ぶときは「設定を選んでから使う」を選びます
 - 専門分野のページは、どちらを選んでも出ます。よく打つ分野 (法律・医学・数学など 11 分野) にチェックを入れると、その分野の話でない文でも用語が出やすくなります。選ばずに次へ進んでもかまいません
 - 入れたら Win + Space で「HaniWord」を選び、半角/全角 キー (US 配列なら Alt + \`) で「あ」にして打ちます
@@ -47,6 +48,7 @@ AI (ニューラルかな漢字変換のモデル [zenz-v3.2-small](https://hugg
 5. Esc を 1 回押すと読み (ひらがな) に戻り、もう 1 回押すと打った分を消します
 6. `kyouhagoogledekensaku` と打つと、google は英字のまま入ります。
    英字になった所を かな にしたいときは、無変換キー (または F6 でひらがな、F7 でカタカナ) で戻せます (ローマ字として読める綴りのときだけ)
+   英単語だけを打ったあとの Space は、英字のまま確定して空白を入れます。日本語にしたいときは変換キーで変換すると、候補の一覧から日本語の候補を選べます (次の語や予測の候補が出ていなければ Tab も同じ)
 7. 設定を変えたら、試すアプリ (メモ帳など) を一度閉じて開き直してください。
    開いたままのアプリには、効かない設定があります
 
@@ -200,6 +202,7 @@ HaniWord のプログラム (ソースコード) は [MIT License](LICENSE) で�
 - 注意の注記の表 (設定でオンにした人だけが使う。CC BY-SA 4.0): ウィキペディア日本語版の記事 (CC BY-SA 4.0)・ライセンスの書かれた NG 語の一覧 (MIT License・Apache License 2.0)・放送や新聞などの記事と手引き (参考文献の一覧は配布物の licenses\caution_references.txt) が挙げている語を選び、注記の文は HaniWord の開発者が書いたもの
 - よくある誤用の表 (CC BY-SA 4.0): 文化庁「国語に関する世論調査」・文化審議会国語分科会「「異字同訓」の漢字の使い分け例」(文部科学省ウェブサイト利用規約) とウィキペディア「日本語の誤用」から作成
 - [zenz-v3.2-small](https://huggingface.co/Miwa-Keita/zenz-v3.2-small-gguf) (Miwa-Keita) — インストール時に取得 (同梱していません)。インストーラーが取る版 (c67e03e) の[モデルカード](https://huggingface.co/Miwa-Keita/zenz-v3.2-small-gguf/blob/c67e03e07d215c869f591b274c1631170d3e11fe/README.md)は Apache-2.0、[今のモデルカード](https://huggingface.co/Miwa-Keita/zenz-v3.2-small-gguf/blob/main/README.md)は CC BY-SA 4.0 と表示しています。HaniWord は、厳しいほうの CC BY-SA 4.0 として扱います
+  - 変換の AI モデルは HaniWord が手を加えたもの（CC BY-SA 4.0、元は Miwa-Keita 氏の zenz-v3.2-small）
 - [llama.cpp](https://github.com/ggml-org/llama.cpp) — MIT License
 - 英単語の表: [JMdict](https://www.edrdg.org/edrdg/licence.html) (CC BY-SA 4.0)・CMUdict・[SCOWL](https://github.com/en-wl/wordlist)
 - 英字の表記の表: 社名・ブランドと、人・地名・組織の英語の名前は Wikidata (CC0)、ソフト・アプリ・サービスの製品名はウィキペディア日本語版の記事の題 (CC BY-SA 4.0) から作成

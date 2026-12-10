@@ -52,9 +52,9 @@ let zenzPreloadSlot = ZenzPreloadSlot()
     zenzPreloadStarted && !zenzPreloadInstalled && !zenzPreloadFailed
 }
 
-/// 設定のモデルの場所 (getOptions の weight と同じ)
+/// 設定のモデルの場所 (getOptions の weight もこれ)。2026-12-04: HaniWord が手を加えた写しがあればそちら (zenz_edit.swift)
 @MainActor func configuredZenzURL() -> URL {
-    execURL.appendingPathComponent((config["model"] as? String) ?? "zenz.gguf")
+    resolvedZenzURL(configured: (config["model"] as? String) ?? "zenz.gguf")
 }
 
 /// zenz の裏読みを始める (1 度だけ)。marks: 起動の段の印を出すか (Initialize からのときだけ)

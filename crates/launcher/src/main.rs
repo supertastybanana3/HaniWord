@@ -108,9 +108,10 @@ fn main() -> anyhow::Result<()> {
 
         let started = Instant::now();
         let stage = Arc::new(AtomicU8::new(STAGE_NONE));
-        let Some(mut server) = start_process(&app.join("azookey-server.exe"), &app, "[server]", Some(stage.clone())) else { break };
+        let omp_env = server_env(env::var_os("OMP_WAIT_POLICY"), llama);
+        let Some(mut server) = start_process(&app.join("azookey-server.exe"), &app, "[server]", Some(stage.clone()), omp_env) else { break };
         if ui_process.is_none() && !server_only {
-            ui_process = start_process(&exe_dir.join("ui.exe"), &exe_dir, "[ui]", None);
+            ui_process = start_process(&exe_dir.join("ui.exe"), &exe_dir, "[ui]", None, None);
         }
         let status = server.wait();
         let code = status.as_ref().ok().and_then(|s| s.code());
@@ -376,6 +377,13 @@ fn learning_quarantine_note(line: &str) -> Option<&str> {
     (note.starts_with("learning files were corrupt") && note.len() <= 400).then_some(note)
 }
 
+/// 2026-11-27 (c/settings-safe): 変換サーバーが settings.json を読めず、初期値で動かして学習を止めた行。記録 (compat_log.txt) に書く文を返す。
+/// 行に入るのは読めなかったわけ (missing・unreadable・unexpected shape) だけ。長すぎる行は書かない
+fn settings_unreadable_note(line: &str) -> Option<&str> {
+    let note = line.trim_end().strip_prefix("haniword-server: ")?;
+    (note.starts_with("settings could not be read") && note.len() <= 300).then_some(note)
+}
+
 /// ai_backend.json の model_error (読めなければ "load_failed"、読めたら消す)
 fn with_model_error(mut status: shared::AiBackendStatus, failed: bool) -> shared::AiBackendStatus {
     if failed {
@@ -420,9 +428,22 @@ fn record(event: &str) {
     }
 }
 
-/// stage: 変換サーバーなら、標準エラーの印で起動の段を進める先
-fn start_process(exe: &Path, dir: &Path, prefix: &str, stage: Option<Arc<AtomicU8>>) -> Option<Child> {
-    let mut child = match Command::new(exe).current_dir(dir).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+/// 2026-12-01: llama.cpp (ggml) は MSVC の OpenMP (vcomp140) のスレッドで CPU の上の処理を回し、終わったあともしばらく回り続けて待つ。
+/// GPU の版 (Vulkan・CUDA) で AI を回していても、変換サーバーの CPU の 9 割ほどがこの待ちだった。GPU の版で起動するときだけ、休んで待つ形を置く
+/// (Vulkan で 1 打鍵あたり 65〜73 ms → 9 ms、AI の時間は同じ)。CPU の版は置かない (AI そのものを CPU で回すので、休むと並列の区切りごとに
+/// スレッドを起こし直し、静かなときでも AI の中央が 77・80 → 102 ms に延びた)。利用者が自分で置いていれば変えない
+fn server_env(existing: Option<std::ffi::OsString>, llama: Llama) -> Option<(&'static str, &'static str)> {
+    (existing.is_none() && llama.is_gpu()).then_some(("OMP_WAIT_POLICY", "PASSIVE"))
+}
+
+/// stage: 変換サーバーなら、標準エラーの印で起動の段を進める先。extra_env: 子の環境に足す 1 つ (変換サーバーの OpenMP の待ち方)
+fn start_process(exe: &Path, dir: &Path, prefix: &str, stage: Option<Arc<AtomicU8>>, extra_env: Option<(&str, &str)>) -> Option<Child> {
+    let mut command = Command::new(exe);
+    command.current_dir(dir).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if let Some((key, value)) = extra_env {
+        command.env(key, value);
+    }
+    let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
             eprintln!("[launcher]: failed to start {}: {error:?}", exe.display());
@@ -453,6 +474,9 @@ fn start_process(exe: &Path, dir: &Path, prefix: &str, stage: Option<Arc<AtomicU
                 // 2026-11-19: 変換サーバーが AI のモデルを読めなかった・読み直して読めた。記録に 1 行書き、ai_backend.json に書く (設定画面が読む)
                 if stage.is_some() {
                     if let Some(note) = learning_quarantine_note(&line) {
+                        record(note);
+                    }
+                    if let Some(note) = settings_unreadable_note(&line) {
                         record(note);
                     }
                     if let Some(failed) = model_event_of_line(&line) {
@@ -560,6 +584,14 @@ mod tests {
         assert_eq!(learning_quarantine_note("learning files were corrupt"), None);
     }
 
+    #[test]
+    fn settings_unreadable_lines_are_recorded() {
+        let line = "haniword-server: settings could not be read (unreadable); using the default settings, and learning is stopped until the settings can be read";
+        assert_eq!(settings_unreadable_note(line), Some(&line["haniword-server: ".len()..]));
+        assert_eq!(settings_unreadable_note("haniword-server: ready"), None);
+        assert_eq!(settings_unreadable_note("settings could not be read (missing)"), None);
+    }
+
     /// 2026-11-19: モデルを読めなかった行と、ai_backend.json の model_error
     #[test]
     fn model_events_update_the_status() {
@@ -588,6 +620,28 @@ mod tests {
         assert_eq!(fallback_reasons("cpu", false, false, true, false, |l: Llama| l != Llama::CpuAvx2, Llama::Cpu), vec!["avx2_missing"]);
         assert_eq!(fallback_reasons("cpu", false, false, false, false, all, Llama::Cpu), vec!["no_avx2"]);
         assert!(fallback_reasons("cpu", false, false, true, false, all, Llama::CpuAvx2).is_empty());
+    }
+
+    /// 2026-12-01: GPU の版で起動する変換サーバーには、OpenMP の休んで待つ形を置く
+    #[test]
+    fn gpu_servers_wait_passively() {
+        assert_eq!(server_env(None, Llama::Vulkan), Some(("OMP_WAIT_POLICY", "PASSIVE")));
+        assert_eq!(server_env(None, Llama::Cuda), Some(("OMP_WAIT_POLICY", "PASSIVE")));
+    }
+
+    /// 2026-12-01: CPU の版 (AVX2・AVX なし) では置かない (AI そのものを CPU で回すので、休むと AI が遅くなる)
+    #[test]
+    fn cpu_servers_keep_the_default_wait() {
+        assert_eq!(server_env(None, Llama::CpuAvx2), None);
+        assert_eq!(server_env(None, Llama::Cpu), None);
+    }
+
+    /// 2026-12-01: 利用者が OMP_WAIT_POLICY を置いていれば、GPU の版でもそのまま渡す (上書きしない)
+    #[test]
+    fn servers_keep_the_users_wait_policy() {
+        assert_eq!(server_env(Some("ACTIVE".into()), Llama::Vulkan), None);
+        assert_eq!(server_env(Some("".into()), Llama::Cuda), None);
+        assert_eq!(server_env(Some("PASSIVE".into()), Llama::CpuAvx2), None);
     }
 
     /// 2026-11-10: 変換サーバーの印の読み取りと、手がかりの 1 行の終了コード

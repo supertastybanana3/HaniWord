@@ -139,7 +139,57 @@ func leftWordGate(leftFirst: (lcid: Int, ruby: String, value: PValue), starterCo
     if let rcid = committedLeftRcid(context: context) {
         return rcid
     }
-    return leftTailKey(context).flatMap { leftTailRcid($0) }
+    if let rcid = leftLatinRcid(context) {
+        return rcid
+    }
+    if let key = leftTailKey(context) {
+        return leftTailRcid(key)
+    }
+    return leftNounRcid(context)
+}
+
+/// 2026-12-06: 英字の語のすぐ後ろから打ち始めたかな (英字の語を確定してから かな を新しく打つ形) を、文頭からでなく名詞・一般 (1285) の右からつなぐ。
+/// 前は左の文脈の終わりが英字だと (B) の見積もりが無く文頭からつないだので、辞書だけの変換が は + 動詞 を 花 + …・した を 下・な + 名詞 を 名 + … にしていた。
+/// 1285 は、英字とかなを 1 つの読みで変換するとき英字 1 字ずつに当てる品詞 (変換器の辞書に無い字の要素、CIDData.一般名詞) と同じ。
+/// あとは今の絞り方 (leftWordGate) のまま。iPad 版の「新しく打ち始めた所のすぐ左が英字なら 1285 の右から」と同じ決まり。
+/// 開発用の切り替え: AZK_LEFT_LATIN=0 で前と同じ (同じ組み立てで前後を比べるため)
+let leftLatinEnabled = devEnvironment["AZK_LEFT_LATIN"] != "0"
+
+/// 2026-12-06 11:2x: 左の文脈が文の区切り (。！？・半角の !?・改行) でも空でもなく、ひらがな・、， でもない (漢字・カタカナ・記号などで終わる) ときも、
+/// 新しく打ち始めた かな を名詞・一般 (1285) の右からつなぐ。前は文頭からつないだので、確定した語のあとに助詞から打つと、辞書だけの変換が
+/// 助詞を文の頭の名詞に取っていた (と + 打って → 塔って・で + 見る → デミル)。続きが名詞など文頭に来やすい語なら、leftWordGate が文頭から変換し直す。
+/// iPad 版と同じ決まり (左の文脈が文の区切りで終わっていなければ 1285 の右から。左が英字のときも同じ)。
+/// 開発用の切り替え: AZK_LEFT_NOUN=0 で前と同じ (英字の AZK_LEFT_LATIN とは別に数えるため)
+let leftNounEnabled = devEnvironment["AZK_LEFT_NOUN"] != "0"
+
+/// 2026-12-06 13:2x: 文頭と同じに扱う、左の文脈の終わりの字 (iPad 版 hw/bracket-main 8e20d6f と同じ表)。
+/// 文の区切り (。！？!? と改行)・開きかっこ (「『（(【〈《“‘[{［｛〔〘〖«‹)・中黒 (・･)・コロン (：:)・※ →・箇条書きの印 (●○■□◆◇★☆)。
+/// 前は開きかっこのすぐ後ろも 1285 の右からつなぎ、頭の助詞をそのまま通していた (「 のすぐ後ろの の + 場 + 死亡。iPad 版で見つけた型)。
+/// 閉じかっこ (」』）)) のあとは今までどおり 1285
+let leftSentenceStarts: Set<Character> = ["。", "！", "？", "!", "?", "\n", "\r", "\r\n",
+    "「", "『", "（", "(", "【", "〈", "《", "“", "‘", "[", "{", "［", "｛", "〔", "〘", "〖", "«", "‹",
+    "・", "･", "：", ":", "※", "→", "●", "○", "■", "□", "◆", "◇", "★", "☆"]
+/// 空白 (半角・全角・タブ)。左の文脈が空白で終わるときは、その前の字で決める (leftNounRcid)
+let leftSpaces: Set<Character> = [" ", "\u{3000}", "\t"]
+
+/// 左の文脈の終わりが文頭と同じに扱う字 (leftSentenceStarts) でも空でもなければ 1285 (ひらがな・、， の終わりは (B) が先に見る)。
+/// 空白で終わるときは、末尾の空白を飛ばした前の字が半角の英字・数字なら今までどおり 1285 (Windows で動く・Copilot は流す の型)、
+/// 日本語・記号・空なら文頭から
+func leftNounRcid(_ context: String, enabled: Bool = leftNounEnabled) -> Int? {
+    guard enabled, let last = context.last else { return nil }
+    if leftSpaces.contains(last) {
+        guard let before = context.reversed().first(where: { !leftSpaces.contains($0) }), before.isASCII,
+              before.isLetter || before.isNumber else { return nil }
+        return 1285
+    }
+    guard !leftSentenceStarts.contains(last) else { return nil }
+    return 1285
+}
+
+/// 左の文脈の終わりが英字 (半角の A–Z・a–z) なら 1285。そうでなければ nil
+func leftLatinRcid(_ context: String, enabled: Bool = leftLatinEnabled) -> Int? {
+    guard enabled, let last = context.unicodeScalars.last, last.isASCII, last.properties.isAlphabetic else { return nil }
+    return 1285
 }
 
 /// 試しの測り用の数 (始点を左の語にした変換の数・文頭から変換し直した数・決めの覚えで左の語からの変換をしなかった数)。LeftWordStatsForTest で読む
@@ -179,6 +229,22 @@ let leftWordDecisionMemoEnabled = devEnvironment["AZK_LEFT_POS_MEMO"] != "0"
     }
     if useLeft { return converted }
     leftWordStats.retried += 1
+    return bos ?? converter.requestCandidates(composing, options: options())
+}
+
+/// 2026-11-25: 一覧の頭を入れ替えた組の残り (分かる + はず) を、頭の語の右の品詞 rcid からつないで変換する。頭の語は辞書の 1 語なので品詞が分かっている。
+/// 絞り方は左の語からの変換と同じ (leftWordGate: 残りの最初の語が文頭に来やすい語なら、文頭から変換し直した結果を使う)。決めの覚えは使わない
+@MainActor func requestCandidatesAfterWord(_ composing: ComposingText, count: Int, rcid: Int, options: () -> ConvertRequestOptions) -> ConversionResult {
+    converter.setStartRcid(rcid)
+    let converted = converter.requestCandidates(composing, options: options())
+    converter.setStartRcid(nil)
+    guard let first = converted.mainResults.first(where: { $0.correspondingCount == count })?.data.first else { return converted }
+    var bos: ConversionResult? = nil
+    let useLeft = leftWordGate(leftFirst: (first.lcid, first.ruby, first.value()), starterConnection: converter.connectionValue(CIDData.BOS.cid, first.lcid)) {
+        bos = converter.requestCandidates(composing, options: options())
+        return bos?.mainResults.first(where: { $0.correspondingCount == count })?.data.first.map { ($0.lcid, $0.ruby, $0.value()) }
+    }
+    if useLeft { return converted }
     return bos ?? converter.requestCandidates(composing, options: options())
 }
 

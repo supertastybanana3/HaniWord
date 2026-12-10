@@ -13,9 +13,14 @@ Get-Process launcher, ui, azookey-server -ErrorAction SilentlyContinue | Where-O
 } | Stop-Process -Force
 Unregister-ScheduledTask -TaskName "HaniWord Startup" -Confirm:$false -ErrorAction SilentlyContinue
 $list = Get-WinUserLanguageList
+$tipRemoved = $false
 foreach ($l in $list) {
     foreach ($tip in @($l.InputMethodTips | Where-Object { $_ -like "*AB8A96CA-A49B-41F3-AECC-A2458BD4CD3D*" })) {
         [void]$l.InputMethodTips.Remove($tip)
+        $tipRemoved = $true
     }
 }
-Set-WinUserLanguageList $list -Force -WarningAction SilentlyContinue
+# 2026-12-01: HaniWord の入力方式が一覧にあったときだけ書き戻す (ほかの言語・入力方式の並びと設定には触らない)
+if ($tipRemoved) {
+    Set-WinUserLanguageList $list -Force -WarningAction SilentlyContinue
+}

@@ -7,7 +7,7 @@
 # 使い方: py -3 scripts\release\package.py --next-words <next_*.hwn と SHA256SUMS.txt のフォルダ> --colloc <colloc_choices.tsv と SHA256SUMS.txt のフォルダ>
 #         [--llama-source <llama.cpp>] [--llama-work C:\hwbuild\llama] [--target-root <build.ps1 の -TargetRoot>]
 #         [--forbid <ほかに入っていてはいけない語 (何回でも)>]
-import argparse, datetime, glob, hashlib, json, os, re, shutil, struct, subprocess, sys, tempfile
+import argparse, datetime, glob, hashlib, importlib.util, json, os, re, shutil, struct, subprocess, sys, tempfile
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 ap = argparse.ArgumentParser()
@@ -121,8 +121,13 @@ put(T64 + r"\azookey-server.exe", FILES)
 for name in ("english_words.tsv", "english_words_extra.tsv", "japanese_vocabulary.json", "JAPANESE_VOCABULARY_NOTES.md",
              "extra_dictionary.tsv", "latin_kana_policy.tsv", "katakana_variants.tsv", "reading_suppress.tsv", "variant_spellings.tsv",
              "misreading_candidates.tsv", "misuse_notes.tsv", "value_adjustments.tsv", "homophone_phrases.tsv", "homophone_triggers.tsv",
-             "homophone_words.tsv", "counter_counts.tsv", "rendaku_readings.tsv", "hyouki_groups.tsv", "casual_words.tsv", "SCOWL_COPYRIGHT.txt"):
+             "homophone_words.tsv", "counter_counts.tsv", "rendaku_readings.tsv", "hyouki_groups.tsv", "casual_words.tsv", "okurigana_honsoku.tsv",
+             "SCOWL_COPYRIGHT.txt"):
     put(os.path.join(REPO, name), FILES)
+# 2026-11-27: 成句・四字熟語の表 (Zenzai の確かめで成句を残すのに使う。JMdict と core_phrases.tsv から tools/extra_dict/make_idiom_words.py で作る。CC BY-SA 4.0)
+put(os.path.join(REPO, "extra_dictionaries", "idiom_words.txt"), FILES)
+# 2026-12-04: 取得した変換の AI モデルに当てる書き換えの表 (install_user_files.ps1 が当てた写しを %APPDATA%\HaniWord に置く。CC BY-SA 4.0)
+put(os.path.join(REPO, "zenz_edit.tsv"), FILES)
 # 2026-11-07 (仕事 (4)): 同音の語の組み合わせの表 colloc_choices.tsv (30MB ほどあるのでリポジトリには入れない。作り方は tools/colloc/README.md)。
 # そのフォルダの SHA256SUMS.txt と合うものだけ。変換サーバーは行を二分探索で引くので、行の形と、鍵 (読み<TAB>文脈の種類<TAB>文脈) のバイトの順も確かめる
 sums = {}
@@ -182,6 +187,14 @@ for path in sorted(glob.glob(runtime + r"\*.dll")):  # Swift と Visual C++ の�
 put(vcomp, FILES)
 put_tree(STORAGE + r"\azooKey_dictionary_storage\Dictionary", os.path.join(FILES, "Dictionary"))
 put_tree(STORAGE + r"\azooKey_emoji_dictionary_storage\EmojiDictionary", os.path.join(FILES, "EmojiDictionary"))
+# 辞書がそろっているか (サブモジュールが初期化されていない作業木では、Dictionary が charID.chid だけでも put_tree が通る)
+_spec = importlib.util.spec_from_file_location("dict_check", os.path.join(os.path.dirname(os.path.abspath(__file__)), "dict_check.py"))
+dict_check = importlib.util.module_from_spec(_spec)
+sys.dont_write_bytecode = True   # scripts\release に __pycache__ を作らない (作業木を汚さない)
+_spec.loader.exec_module(dict_check)
+_dict_problems = dict_check.check(FILES)
+if _dict_problems:
+    sys.exit("dictionary incomplete (are the submodules initialized?): " + "; ".join(_dict_problems))
 # 2026-11-10: cpu_avx2 (AVX2・FMA・F16C を使う CPU 版。launcher が CPU の命令を見て llama_cpu と選び分ける) を足した
 for variant, names in (("vulkan", ("llama.dll", "ggml.dll", "ggml-base.dll", "ggml-cpu.dll", "ggml-vulkan.dll")),
                        ("cpu_avx2", ("llama.dll", "ggml.dll", "ggml-base.dll", "ggml-cpu.dll")),
@@ -302,12 +315,13 @@ section("データの出典", """
 - 変換の AI モデル (zenz-v3.2-small, Miwa-Keita) はこのソフトに同梱せず、利用者が Hugging Face から取得します (取る版 c67e03e のモデルカードの表示は Apache-2.0、今のモデルカードの表示は CC BY-SA 4.0。HaniWord は厳しいほうの CC BY-SA 4.0 として扱います。
   取る版のモデルカード: https://huggingface.co/Miwa-Keita/zenz-v3.2-small-gguf/blob/c67e03e07d215c869f591b274c1631170d3e11fe/README.md
   今のモデルカード: https://huggingface.co/Miwa-Keita/zenz-v3.2-small-gguf/blob/main/README.md)。
+- 変換の AI モデルは HaniWord が手を加えたもの（CC BY-SA 4.0、元は Miwa-Keita 氏の zenz-v3.2-small）。zenz_edit.tsv は、取得したモデルに当てる書き換えの表 (CC BY-SA 4.0)。
 """)
 section("分野辞書 (domain\\domain_<名前>.*、11 分野) — 材料ごとの条件 (多くは CC BY-SA 4.0)。"
         "licenses\\domain_dictionaries_LICENSE.txt と、出典の記事の一覧 licenses\\domain_<名前>_wikipedia.txt・_wikibooks.txt",
         read(os.path.join(LIC, "domain_dictionaries_LICENSE.txt")))
 section("オフにできない追加辞書 (domain\\domain_core_*.*) と、代わりの字の成句・よくある誤用・難読語の同音語の表 "
-        "(variant_spellings.tsv・misreading_candidates.tsv・misuse_notes.tsv・homophone_phrases.tsv・homophone_triggers.tsv・homophone_words.tsv・counter_counts.tsv・rendaku_readings.tsv・hyouki_groups.tsv・colloc_choices.tsv・casual_words.tsv) — 材料ごとの条件。"
+        "(variant_spellings.tsv・idiom_words.txt・misreading_candidates.tsv・misuse_notes.tsv・homophone_phrases.tsv・homophone_triggers.tsv・homophone_words.tsv・counter_counts.tsv・rendaku_readings.tsv・hyouki_groups.tsv・colloc_choices.tsv・casual_words.tsv) — 材料ごとの条件。"
         "licenses\\extra_dictionaries_LICENSE.txt",
         read(os.path.join(LIC, "extra_dictionaries_LICENSE.txt")))
 # 2026-11-07 (仕事 40): 注意の注記 (misuse_notes.tsv の 差別・言い換え の行) の参考文献の一覧 (注記の [n]、SIST 02 の Web の形・Internet Archive の写しつき) と、
